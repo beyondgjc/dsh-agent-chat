@@ -4,6 +4,8 @@
  */
 const $ = (sel) => document.querySelector(sel);
 
+const DEFAULT_MOCK_AGENT = { kind: "mock", label: "mock（模拟，零模型调用）", installed: true };
+
 const state = {
   connFail: false,
   retryMs: null,
@@ -19,7 +21,8 @@ const state = {
   lastRosterKey: null,
   lastHeadKey: null,
   timer: null,
-  agents: [],
+  agents: [DEFAULT_MOCK_AGENT],
+  agentsLoaded: false,
   newForm: { cwd: "", members: [] },
   pickerDir: "",
   pickerParent: null,
@@ -513,27 +516,51 @@ async function sendComposer() {
 
 /* ---------------- 拉人 ---------------- */
 
-async function loadAgentKinds() {
-  try {
-    const d = await api("/api/agents");
-    // 目录序 = registry CDN 原生数组序（不稳定，内置尾巴吊底）：mock 保持置顶默认，
-    // 其余按 kind 字母序——已安装/未安装两个 optgroup 各自有序、codebuddy 归位
-    const kinds = (d.agents ?? [])
-      .map((a) => ({
+let agentKindsInFlight = null;
+let forcedAgentKindsInFlight = null;
+
+function loadAgentKinds(forceRefresh = false) {
+  if (forcedAgentKindsInFlight) return forcedAgentKindsInFlight;
+  if (forceRefresh) {
+    forcedAgentKindsInFlight = (async () => {
+      await agentKindsInFlight?.catch(() => {});
+      return readAgentKinds(true);
+    })().finally(() => { forcedAgentKindsInFlight = null; });
+    return forcedAgentKindsInFlight;
+  }
+  agentKindsInFlight ??= readAgentKinds(false).finally(() => { agentKindsInFlight = null; });
+  return agentKindsInFlight;
+}
+
+async function readAgentKinds(forceRefresh) {
+  const d = await api(forceRefresh ? "/api/agents?refresh=1" : "/api/agents");
+  // 目录序 = registry CDN 原生数组序（不稳定，内置尾巴吊底）：mock 保持置顶默认，
+  // 其余按 kind 字母序——已安装/未安装两个 optgroup 各自有序、codebuddy 归位
+  const kinds = (d.agents ?? [])
+    .map((a) => {
+      const ver = a.version ?? "";
+      const latest = a.latestVersion ?? ver;
+      const upg = !!(a.installed && a.updateAvailable);
+      return {
         kind: a.kind,
-        label: `${a.kind}（${a.version}）`,
+        label: upg ? `${a.kind}（${ver} → 可升级 ${latest}）` : `${a.kind}（${ver}）`,
         pkg: a.pkg ?? "",
-        version: a.version ?? "",
+        version: ver,
+        installedVersion: a.installedVersion ?? null,
+        latestVersion: latest,
+        updateAvailable: upg,
+        distKind: a.distKind ?? "npx",
         installed: !!a.installed,
         login: !!a.login,
         loginNote: a.loginNote ?? null,
-      }))
-      .sort((a, b) => a.kind.localeCompare(b.kind));
-    state.agents = [{ kind: "mock", label: "mock（模拟，零模型调用）", installed: true }].concat(kinds);
-  } catch {
-    state.agents = [{ kind: "mock", label: "mock（模拟，零模型调用）", installed: true }];
-  }
+      };
+    })
+    .sort((a, b) => a.kind.localeCompare(b.kind));
+  state.agents = [DEFAULT_MOCK_AGENT].concat(kinds);
+  state.agentsLoaded = true;
   renderAgentSelect();
+  refreshNewFormAgentSelects();
+  return d;
 }
 
 /* 应用下拉选项（含未安装分组）；建群表单与拉人下拉共用 */
@@ -556,7 +583,7 @@ function renderAgentSelect() {
   sel.onchange = () => renderAgentHint();
   const installed = state.agents.filter((a) => a.installed);
   sel.innerHTML = agentOptionsHtml(sel.value);
-  if (!state.agents.some((a) => a.kind === sel.value && a.installed)) {
+  if (!state.agents.some((a) => a.kind === sel.value)) {
     sel.value = installed[0]?.kind ?? "mock";
   }
   renderAgentHint();
@@ -567,8 +594,8 @@ function renderAgentHint() {
   if (!hint) return;
   const cur = state.agents.find((a) => a.kind === $("#am-app")?.value);
   if (!cur) { hint.hidden = true; return; }
-  if (cur.installed) {
-    // 已安装：给出登录向导入口（不探测登录态——失败信号驱动）
+  if (cur.installed && !cur.updateAvailable) {
+    // 已安装且无更新：仅在需要登录时给出登录向导入口（不探测登录态——失败信号驱动）
     hint.hidden = !cur.login;
     hint.classList.toggle("info", !!cur.login);
     if (cur.login) {
@@ -583,33 +610,11 @@ function renderAgentHint() {
     }
     return;
   }
-  hint.classList.remove("info");
+  const isUpgrade = !!(cur.installed && cur.updateAvailable);
+  hint.classList.toggle("info", isUpgrade);
   hint.hidden = false;
-  hint.innerHTML = installCardHtml(cur, amInstallUi[cur.kind]);
-  hint.querySelector("[data-install-kind]")?.addEventListener("click", async () => {
-    amInstallUi[cur.kind] = { running: true };
-    renderAgentHint();
-    try { await post(`/api/agents/${cur.kind}/install`); } catch (e) {
-      showBanner(`安装启动失败：${e.message}`);
-      amInstallUi[cur.kind] = { running: false };
-      renderAgentHint();
-      return;
-    }
-    const timer = setInterval(async () => {
-      try {
-        const st = await api(`/api/agents/${cur.kind}/install/status`);
-        amInstallUi[cur.kind] = { running: st.running, code: st.code };
-        if (!st.running) {
-          clearInterval(timer);
-          if (st.installed) showBanner(`${cur.kind} 安装完成。`, "ok");
-          await loadAgentKinds();
-          const sel = document.getElementById("am-app");
-          if (sel && state.agents.some((a) => a.kind === cur.kind)) sel.value = cur.kind;
-        }
-        renderAgentHint();
-      } catch { clearInterval(timer); }
-    }, 1200);
-  });
+  hint.innerHTML = installCardHtml(cur, installUi[cur.kind]);
+  hint.querySelector("[data-install-kind]")?.addEventListener("click", () => installAgent(cur));
   hint.querySelector("[data-login-kind]")?.addEventListener("click", async () => {
     try { const r = await post(`/api/agents/${cur.kind}/login`); showBanner("已打开登录终端窗口——完成登录后关闭窗口并重试。", "ok"); }
     catch (e) { showBanner(`打开登录窗口失败：${e.message}`); }
@@ -645,71 +650,91 @@ const INFO_SVG =
   '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">' +
   '<circle cx="8" cy="8" r="6.2"/><path d="M8 7.4v3.4"/><circle cx="8" cy="5.2" r=".7" fill="currentColor" stroke="none"/></svg>';
 
-function installStatusHtml(st) {
+function installStatusHtml(st, isUpgrade = false) {
   return st?.running
-    ? '<span class="ih-status">安装中…</span>'
+    ? `<span class="ih-status">${isUpgrade ? "升级中…" : "安装中…"}</span>`
     : st?.code === 0
-      ? '<span class="ih-status">安装完成 ✓</span>'
+      ? `<span class="ih-status">${isUpgrade ? "升级完成 ✓" : "安装完成 ✓"}</span>`
       : st?.code != null && st.code !== 0
         ? `<span class="ih-status">失败（退出码 ${st.code}）</span>`
         : "";
 }
 
 function installCardHtml(a, st) {
+  const isUpgrade = !!(a.installed && a.updateAvailable);
+  const targetVer = a.latestVersion ?? a.version;
   const loginBtn =
-    a.login && st?.code === 0
+    a.login && (isUpgrade || st?.code === 0)
       ? `<button type="button" class="ghost" data-login-kind="${esc(a.kind)}">打开登录窗口</button>`
       : "";
+  const icon = isUpgrade ? INFO_SVG : WARN_SVG;
+  const title = isUpgrade
+    ? `${esc(a.kind)} 有新版本 ${esc(targetVer)}（当前 ${esc(a.installedVersion ?? a.version)}）`
+    : `${esc(a.kind)} 未安装`;
+  const detail =
+    a.distKind === "binary" || !a.pkg
+      ? `将下载官方预编译程序 <code>${esc(a.kind)}@${esc(targetVer)}</code>（SHA256 校验，无需 Node.js/npm）${isUpgrade ? "；升级后新群或重连成员生效" : ""}`
+      : `将精确${isUpgrade ? "升级" : "安装"} <code>${esc(a.pkg)}@${esc(targetVer)}</code>（需本机 Node.js/npm）${isUpgrade ? "；升级后新群或重连成员生效" : ""}`;
+  const btnText = st?.running
+    ? isUpgrade ? "升级中…" : "安装中…"
+    : isUpgrade ? "一键升级" : "一键安装";
   return (
-    `<div class="ih-head">${WARN_SVG}<span>${esc(a.kind)} 未安装</span>${installStatusHtml(st)}</div>` +
-    `<div class="ih-detail">将精确安装 <code>${esc(a.pkg)}@${esc(a.version)}</code>（需本机 Node.js/npm）</div>` +
-    `<div class="ih-actions"><button type="button" class="ghost" data-install-kind="${esc(a.kind)}"${st?.running ? " disabled" : ""}>${st?.running ? "安装中…" : "一键安装"}</button>${loginBtn}</div>`
+    `<div class="ih-head">${icon}<span>${title}</span>${installStatusHtml(st, isUpgrade)}</div>` +
+    `<div class="ih-detail">${detail}</div>` +
+    `<div class="ih-actions"><button type="button" class="ghost" data-install-kind="${esc(a.kind)}"${st?.running ? " disabled" : ""}>${btnText}</button>${loginBtn}</div>`
   );
 }
 
-/* 建群表单的成员应用选中了未安装项时：精确版本一键安装 + 登录窗口（冷启动引导） */
-const gfInstallUi = {};
-/* 拉人下拉的安装状态（同结构） */
-const amInstallUi = {};
+/* 建群表单的成员应用选中了未安装/可升级项时：精确版本一键安装/升级 + 登录窗口 */
+const installUi = Object.create(null);
+
+async function installAgent(agent) {
+  const { kind, latestVersion, updateAvailable } = agent;
+  if (installUi[kind]?.running) return;
+  const action = updateAvailable ? "升级" : "安装";
+  const params = new URLSearchParams();
+  if (latestVersion) params.set("version", latestVersion);
+  if (updateAvailable) params.set("upgrade", "1");
+  const endpoint = "/api/agents/" + encodeURIComponent(kind) + "/install";
+  const render = () => { renderAgentHint(); syncGfInstallHint(); };
+  installUi[kind] = { running: true };
+  render();
+  try {
+    await post(endpoint + "?" + params);
+    let status;
+    do {
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      status = await api(endpoint + "/status");
+    } while (status.running);
+    installUi[kind] = status;
+    if (status.code !== 0 || !status.installed) throw new Error(status.lines?.at(-1) ?? "未找到已安装的应用");
+    await loadAgentKinds();
+    const current = state.agents.find((item) => item.kind === kind);
+    if (updateAvailable && current?.installedVersion !== latestVersion) throw new Error("未检测到目标版本");
+    showBanner(kind + " " + action + "完成。" + (updateAvailable ? "新建或重连成员时生效。" : ""), "ok");
+  } catch (e) {
+    installUi[kind] = { running: false, code: -1 };
+    showBanner(action + "未完成：" + e.message);
+  } finally {
+    render();
+  }
+}
 
 function syncGfInstallHint() {
   const host = $("#gf-install-hint");
   if (!host) return;
-  const missing = [...new Set(state.newForm.members.map((m) => m.appId))].filter((k) => {
+  const targets = [...new Set(state.newForm.members.map((m) => m.appId))].filter((k) => {
     const a = state.agents.find((x) => x.kind === k);
-    return a && a.installed === false;
+    return a && (a.installed === false || a.updateAvailable);
   });
-  if (missing.length === 0) { host.hidden = true; host.innerHTML = ""; return; }
+  if (targets.length === 0) { host.hidden = true; host.innerHTML = ""; return; }
   host.hidden = false;
-  host.innerHTML = missing
-    .map((k) => installCardHtml(state.agents.find((x) => x.kind === k), gfInstallUi[k]))
+  host.innerHTML = targets
+    .map((k) => installCardHtml(state.agents.find((x) => x.kind === k), installUi[k]))
     .join("");
   for (const b of host.querySelectorAll("[data-install-kind]")) {
-    b.addEventListener("click", async () => {
-      const k = b.dataset.installKind;
-      gfInstallUi[k] = { running: true };
-      syncGfInstallHint();
-      try { await post(`/api/agents/${k}/install`); } catch (e) {
-        showBanner(`安装启动失败：${e.message}`);
-        gfInstallUi[k] = { running: false };
-        syncGfInstallHint();
-        return;
-      }
-      const timer = setInterval(async () => {
-        try {
-          const st = await api(`/api/agents/${k}/install/status`);
-          gfInstallUi[k] = { running: st.running, code: st.code };
-          if (!st.running) {
-            clearInterval(timer);
-            if (st.installed) showBanner(`${k} 安装完成。`, "ok");
-            await loadAgentKinds(); // 刷新两处下拉的安装状态
-            renderNewFormMembers();
-          } else {
-            syncGfInstallHint();
-          }
-        } catch { clearInterval(timer); }
-      }, 1200);
-    });
+    const agent = state.agents.find((a) => a.kind === b.dataset.installKind);
+    b.addEventListener("click", () => installAgent(agent));
   }
   for (const b of host.querySelectorAll("[data-login-kind]")) {
     b.addEventListener("click", async () => {
@@ -757,6 +782,20 @@ function renderNewFormMembers() {
   syncGfInstallHint();
 }
 
+/** 异步目录就绪后原地刷新已打开的新建表单成员下拉，不破坏输入框焦点与已有文本 */
+function refreshNewFormAgentSelects() {
+  const form = $("#new-form");
+  const el = $("#gf-members");
+  if (!form || form.hidden || !el) return;
+  for (const sel of el.querySelectorAll("select[data-field]")) {
+    const m = state.newForm.members[Number(sel.dataset.idx)];
+    if (!m) continue;
+    sel.innerHTML = agentOptionsHtml(m.appId);
+    if (state.agents.some((a) => a.kind === m.appId)) sel.value = m.appId;
+  }
+  syncGfInstallHint();
+}
+
 function showNewForm() {
   $("#empty").hidden = true;
   $("#view").hidden = true;
@@ -766,6 +805,7 @@ function showNewForm() {
     state.newForm.members.push({ appId: "mock", label: "", envRaw: "" });
   }
   renderNewFormMembers();
+  if (!state.agentsLoaded) loadAgentKinds().catch(() => {});
 }
 
 async function pickDirectory() {
@@ -860,6 +900,34 @@ async function main() {
     state.newForm.members.push({ appId: "mock", label: "", envRaw: "" });
     renderNewFormMembers();
   });
+  const bindRefreshAgents = (sel) => {
+    const btn = $(sel);
+    if (!btn) return;
+    btn.addEventListener("click", async () => {
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "检查中…";
+      try {
+        const result = await loadAgentKinds(true);
+        if (result.registryRefreshed === false) {
+          showBanner("无法连接 ACP 注册表，当前显示上次获取的目录。");
+          return;
+        }
+        const updates = state.agents.filter((a) => a.installed && a.updateAvailable).length;
+        showBanner(
+          updates > 0 ? `已刷新目录：发现 ${updates} 个可用更新。` : "已检查 ACP 注册表，未发现可用更新。",
+          "ok",
+        );
+      } catch {
+        showBanner("刷新应用目录失败，请稍后重试。");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    });
+  };
+  bindRefreshAgents("#gf-refresh-agents");
+  bindRefreshAgents("#am-refresh-agents");
   $("#gf-create").addEventListener("click", createGroup);
   $("#btn-send").addEventListener("click", sendComposer);
   $("#composer").addEventListener("keydown", (e) => {

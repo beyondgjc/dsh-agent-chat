@@ -13,6 +13,7 @@
   代理复用 workbench 完整 UI）；**面板切换停靠保活**（选中/滚动/草稿/轮询全保留），
   tab 态记 localStorage。板面内即完整工作台能力：群聊室的成员档位（模型/思考强度/
   读写模式）、拉人/归队、讨论的阶段流水线 + 预算账本 + 决策导出
+- **ACP 应用升级**：新建群聊、添加成员或新建讨论时可检查更新，查看当前版本和可升级版本，并一键升级。
 - **安装/登录引导**：应用下拉区分已安装/未安装（registry 驱动）——选中未安装项出现
   精确版本一键安装卡，装完出现登录窗口（可见终端，OAuth 在终端完成）；群聊与讨论
   两处表单同款
@@ -110,10 +111,10 @@ npm run publish-engine # gh release create/upload（发布引擎二进制；源�
 - [awesome-dsh-plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin) 收录 PR
   [#16034](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/16034)（workflow 分类，
   双语条目 + 截图条目）
-- npm：`dsh-agent-chat@0.2.26`（latest）；引擎 artifact 随版本发布（v0.2.24/25/26）
+- 插件通过 npm 分发，引擎制品随版本发布。 [dsh-agent-chat](https://www.npmjs.com/package/dsh-agent-chat)
 - 引擎分发 = PyLance 模式：公开插件壳 + 私有引擎源码 + Releases 二进制产物
 
-## 当前状态（v0.2.26 · npm latest）
+## 当前状态
 
 - 已实测：双适配器（codex-acp + codebuddy）创建群 ~30s 接入；引擎自动拉起、portfile
   握手、面板自愈、首启下载（真实 Releases E2E）；成员读写模式档位（协议级硬护栏 +
@@ -123,7 +124,6 @@ npm run publish-engine # gh release create/upload（发布引擎二进制；源�
   - 真适配器冷启动 25~30s 属正常（创建请求超时已放宽到 90s）
   - npm 包不含引擎：首次打开面板需联网下载（离线机器建议 Super Agent 桌面版，插件会
     经 portfile 自动发现）
-  - npm 已发布的 0.2.26 仍注入工具面；GitHub main 已默认关，下一版本（0.2.27）对齐
   - 模型工具面默认关（`config.tools: true` 开启），当前先满足 UI 使用
   - dsh 的 ACP 侧未广播 modes → dsh 成员的只读档位为提示词软约束（诚实标注；
     发现是动态的，dsh 未来实现 modes 会自动升级为硬护栏）

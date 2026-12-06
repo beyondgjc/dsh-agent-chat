@@ -1523,6 +1523,27 @@ bind("#nf-add-participant", () => {
   state.participantRoles.push("");
   renderParticipantRows();
 });
+bind("#nf-refresh-agents", async () => {
+  const btn = $("#nf-refresh-agents");
+  const orig = btn?.textContent ?? "检查更新";
+  if (btn) { btn.disabled = true; btn.textContent = "检查中…"; }
+  try {
+    const result = await loadAgentOptions(true);
+    if (result.registryRefreshed === false) {
+      showBanner("无法连接 ACP 注册表，当前显示上次获取的目录。");
+      return;
+    }
+    const updates = state.agentList.filter((a) => a.installed && a.updateAvailable).length;
+    showBanner(
+      updates > 0 ? `已刷新目录：发现 ${updates} 个可用更新。` : "已检查 ACP 注册表，未发现可用更新。",
+      "ok",
+    );
+  } catch {
+    showBanner("刷新应用目录失败，请稍后重试。");
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
+});
 bind("#nf-create", createDiscussion);
 bind("#nf-cancel", () => {
   $("#new-form").hidden = true;
@@ -1546,62 +1567,76 @@ bind("#pk-ok", () => {
 
 const installUiState = {};
 
-/* 参与者里选中了未安装应用时，给出精确版本一键安装 + 登录窗口（冷启动引导） */
+/* 参与者里选中了未安装或可升级应用时，给出精确版本一键安装/升级 + 登录窗口 */
 function syncInstallHint() {
   const host = document.getElementById("nf-install-hint");
   if (!host) return;
-  const missing = [...new Set(state.participantKinds)].filter((k) => {
+  const targets = [...new Set(state.participantKinds)].filter((k) => {
     const a = state.agentList.find((x) => x.kind === k);
-    return a && a.installed === false;
+    return a && (a.installed === false || a.updateAvailable);
   });
-  if (missing.length === 0) { host.hidden = true; host.innerHTML = ""; return; }
+  if (targets.length === 0) { host.hidden = true; host.innerHTML = ""; return; }
   host.hidden = false;
-  host.innerHTML = missing
+  host.innerHTML = targets
     .map((k) => {
       const a = state.agentList.find((x) => x.kind === k);
+      const isUpgrade = !!(a.installed && a.updateAvailable);
+      const targetVer = a.latestVersion ?? a.version;
       const st = installUiState[k] ?? {};
       const status = st.running
-        ? "安装中…"
+        ? isUpgrade ? "升级中…" : "安装中…"
         : st.code === 0
-          ? "安装完成 ✓"
+          ? isUpgrade ? "升级完成 ✓" : "安装完成 ✓"
           : st.code != null && st.code !== 0
             ? "失败（退出码 " + st.code + "）"
             : "";
       const loginBtn =
-        a.login && st.code === 0
+        a.login && (isUpgrade || st.code === 0)
           ? ' <button type="button" class="ghost" data-login="' + esc(k) + '">打开登录窗口</button>'
           : "";
-      return '<div><span class="muted small">' + esc(k) + " 未安装——将精确安装 " + esc(a.pkg) + "@" + esc(a.version) + "（需本机 Node.js/npm）。" + status + '</span> <button type="button" class="ghost" data-install="' + esc(k) + '"' + (st.running ? " disabled" : "") + ">一键安装</button>" + loginBtn + "</div>";
+      const actionLabel = isUpgrade ? "一键升级" : "一键安装";
+      const prefix = isUpgrade
+        ? esc(k) + " 有新版本 " + esc(targetVer) + "（当前 " + esc(a.installedVersion ?? a.version) + "）——"
+        : esc(k) + " 未安装——";
+      const installDesc =
+        a.distKind === "binary" || !a.pkg
+          ? prefix + "将下载官方预编译程序 v" + esc(targetVer) + "（SHA256 校验）。"
+          : prefix + "将精确" + (isUpgrade ? "升级" : "安装") + " " + esc(a.pkg) + "@" + esc(targetVer) + "（需本机 Node.js/npm）。";
+      return '<div><span class="muted small">' + installDesc + status + '</span> <button type="button" class="ghost" data-install="' + esc(k) + '"' + (st.running ? " disabled" : "") + ">" + actionLabel + "</button>" + loginBtn + "</div>";
     })
     .join("");
   for (const b of host.querySelectorAll("[data-install]")) {
     b.addEventListener("click", async () => {
       const k = b.dataset.install;
+      const agent = state.agentList.find((x) => x.kind === k);
+      const isUpgrade = !!agent?.updateAvailable;
+      const action = isUpgrade ? "升级" : "安装";
+      const params = new URLSearchParams();
+      if (agent?.latestVersion) params.set("version", agent.latestVersion);
+      if (isUpgrade) params.set("upgrade", "1");
+      const endpoint = "/api/agents/" + encodeURIComponent(k) + "/install";
       installUiState[k] = { running: true };
       syncInstallHint();
-      try { await post(`/api/agents/${k}/install`); } catch (e) {
-        showBanner(`安装启动失败：${e.message}`);
-        installUiState[k] = { running: false };
-        syncInstallHint();
-        return;
+      try {
+        await post(endpoint + "?" + params);
+        let status;
+        do {
+          await new Promise((resolve) => setTimeout(resolve, 1200));
+          status = await api(endpoint + "/status");
+        } while (status.running);
+        installUiState[k] = status;
+        if (status.code !== 0 || !status.installed) throw new Error(status.lines?.at(-1) ?? "未找到已安装的应用");
+        const d = await api("/api/agents");
+        state.agentList = sortAgents(d.agents);
+        const current = state.agentList.find((item) => item.kind === k);
+        if (isUpgrade && current?.installedVersion !== agent.latestVersion) throw new Error("未检测到目标版本");
+        showBanner(k + " " + action + "完成。" + (isUpgrade ? "新建或重连成员时生效。" : ""), "ok");
+      } catch (e) {
+        installUiState[k] = { running: false, code: -1 };
+        showBanner(action + "未完成：" + e.message);
+      } finally {
+        renderParticipantRows();
       }
-      const timer = setInterval(async () => {
-        try {
-          const st = await api(`/api/agents/${k}/install/status`);
-          installUiState[k] = { running: st.running, code: st.code };
-          if (!st.running) {
-            clearInterval(timer);
-            if (st.installed) showBanner(`${k} 安装完成。`, "ok");
-            try {
-              const d = await api("/api/agents");
-              state.agentList = sortAgents(d.agents);
-            } catch {}
-            renderParticipantRows();
-          } else {
-            syncInstallHint();
-          }
-        } catch { clearInterval(timer); }
-      }, 1200);
     });
   }
   for (const b of host.querySelectorAll("[data-login]")) {
@@ -1638,8 +1673,10 @@ function renderParticipantRows() {
               // 安装引导永远不可达，评审外用户实测反馈 2026-11-17）
               const installed = list.filter((a) => a.installed);
               const missing = list.filter((a) => !a.installed);
-              const opt = (a) =>
-                `<option value="${esc(a.kind)}" ${a.kind === kind ? "selected" : ""}>${esc(a.label)}${a.installed === false ? "（未安装）" : ""}</option>`;
+              const opt = (a) => {
+                const verTag = a.installed && a.updateAvailable ? `（可升级 ${a.latestVersion}）` : "";
+                return `<option value="${esc(a.kind)}" ${a.kind === kind ? "selected" : ""}>${esc(a.label)}${esc(verTag)}${a.installed === false ? "（未安装）" : ""}</option>`;
+              };
               return (
                 installed.map(opt).join("") +
                 (missing.length
@@ -1716,13 +1753,14 @@ function sortAgents(list) {
   );
 }
 
-async function loadAgentOptions() {
+async function loadAgentOptions(forceRefresh = false) {
   try {
-    const d = await api("/api/agents");
+    const d = await api(`/api/agents${forceRefresh ? "?refresh=1" : ""}`);
     state.agentList = sortAgents(d.agents);
     state.defaultPair = Array.isArray(d.defaultPair) ? d.defaultPair : [];
-    resetParticipantKinds();
+    if (!forceRefresh || state.participantKinds.length === 0) resetParticipantKinds();
     renderParticipantRows();
+    if (forceRefresh) return d;
     // D-30：内置讨论模板下拉
     const t = await api("/api/templates");
     state.templates = Array.isArray(t.templates) ? t.templates : [];
@@ -1734,7 +1772,8 @@ async function loadAgentOptions() {
           .map((x) => `<option value="${esc(x.id)}">${esc(x.name)}</option>`)
           .join("");
     }
-  } catch {
+  } catch (err) {
+    if (forceRefresh) throw err;
     const el = $("#nf-participants");
     if (el) {
       el.innerHTML = `<div class="banner">参与者列表加载失败，请刷新页面</div>`;
