@@ -25,7 +25,7 @@ export interface Config {
   engineAuto?: boolean
   /** 模型工具面（5 个 super_* 工具 + agent-chat skill 同步）：默认**关**。
    *  用户定案 2026-11-17：先满足 UI 面板使用，工具面后续迭代；开启时注册工具并同步 skill，
-   *  关闭时回收历史同步的 skill 目录（stale 内容会把模型指向不存在的工具）。 */
+   *  关闭时只回收内容仍与内置版本一致的 SKILL.md。 */
   tools?: boolean
 }
 
@@ -59,15 +59,16 @@ export function apply(ctx: any, config: Config = {}, homeDir?: string): void {
   if (config.engineAuto !== false) {
     ctx.effect(
       () => {
+        const lifetime = new AbortController()
         void (async () => {
           try {
-            const r = await ensureEngine(() => api.resolveBase())
-            if (!r.live) console.warn('[dsh-agent-chat] 引擎不可用：', engineStatus().lastError)
+            const r = await ensureEngine(() => api.resolveBase(), lifetime.signal)
+            if (!r.live && !lifetime.signal.aborted) console.warn('[dsh-agent-chat] 引擎不可用：', engineStatus().lastError)
           } catch (error) {
             console.warn('[dsh-agent-chat] 引擎初始化异常（忽略）：', error)
           }
         })()
-        return () => killEngine()
+        return () => { lifetime.abort(); killEngine() }
       },
       'dsh-agent-chat: bundled engine',
     )

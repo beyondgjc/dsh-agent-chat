@@ -77,6 +77,29 @@ describe('super route handler（/wb 复用通道 + /api 反代）', () => {
     }
   }
 
+  test('DSH 鉴权覆盖 shell、资源、健康检查与 API，拒绝时不访问引擎', async () => {
+    const guarded = createSuperRouteHandler(api, () => ({ requestRejection: () => 401 }))
+    const count = seen.length
+    for (const suffix of ['/health', '/setup/status', '/shell', '/wb/groups', '/api/groups']) {
+      const { res, captured } = fakeRes()
+      await guarded(fakeReq(ROUTE_PREFIX + suffix), res)
+      assert.equal(captured.status, 401)
+    }
+    assert.equal(seen.length, count)
+  })
+
+  test('无新版宿主连接服务时只接受本机，拒绝跨协议和超限请求', async () => {
+    const cases: Record<string, string>[] = [{ host: 'example.com' }, { host: 'localhost', origin: 'https://localhost' }]
+    for (const headers of cases) {
+      const { res, captured } = fakeRes()
+      await handler(fakeReq(ROUTE_PREFIX + '/api/groups', 'POST', '{}', headers), res)
+      assert.equal(captured.status, 403)
+    }
+    const { res, captured } = fakeRes()
+    await handler(fakeReq(ROUTE_PREFIX + '/api/groups', 'POST', 'a'.repeat(1_000_001)), res)
+    assert.equal(captured.status, 413)
+  })
+
   test('health → 200 + 当前上游', async () => {
     const { res, captured } = fakeRes()
     await handler(fakeReq(`${ROUTE_PREFIX}/health`), res)

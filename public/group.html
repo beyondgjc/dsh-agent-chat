@@ -25,38 +25,28 @@
         <path d="M6.2 2.8v10.4"/>
       </svg>
     </button>
-    <span class="brand-mark" aria-hidden="true">
-      <span class="brand-char">群</span>
-      <svg class="brand-orbit" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-        <circle cx="12" cy="12" r="2.6" />
-        <circle cx="6" cy="7" r="1.6" />
-        <circle cx="18.4" cy="7.6" r="1.6" />
-        <circle cx="16.2" cy="17.4" r="1.6" />
-        <circle cx="6.8" cy="16.6" r="1.6" />
-      </svg>
-    </span>
-    <h1>Super Agent 群聊室</h1>
-    <span class="muted">仅本机回环 · 绑定文件夹 · 成员在群期间单一会话</span>
+    <h1>Agent 协作台</h1>
     <div class="page-switch" role="group" aria-label="面板切换">
       <button type="button" data-page="groups" aria-pressed="true">群聊</button>
       <button type="button" data-page="disc" aria-pressed="false">讨论</button>
     </div>
     <div class="theme-switch" role="group" aria-label="界面主题">
-      <button type="button" id="theme-paper" aria-pressed="true">素纸</button>
-      <button type="button" id="theme-signal" aria-pressed="false">信号台</button>
+      <button type="button" id="theme-paper" aria-pressed="true">浅色</button>
+      <button type="button" id="theme-signal" aria-pressed="false">深色</button>
     </div>
   </header>
-  <div id="banner" class="banner" hidden style="margin: 8px 16px"></div>
+  <div role="status" id="banner" class="banner" hidden style="margin: 8px 16px"></div>
   <main>
     <aside>
       <button id="btn-new">＋ 新建群聊</button>
+      <h2 class="history-title">群聊记录</h2>
       <div id="group-list"></div>
       <div class="muted small" id="legend">
-        群 = 绑定文件夹的持久容器；成员可随时拉/踢；被踢后可召回（归队复用原会话）。
-        成员互 @ 自动接力：连击有上限，静默即收板。
+        每个群共享一个工作目录。默认全员回复，@ 成员可指定发言人。成员之间可以继续点名。
       </div>
     </aside>
     <section id="main">
+      <div id="load-status" role="status" hidden></div>
       <div id="empty" class="muted">
         <svg class="empty-icon" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
           <path d="M8 12.5C8 9.5 10.5 7 13.5 7h21C37.5 7 40 9.5 40 12.5v15c0 3-2.5 5.5-5.5 5.5H20l-8 8v-8.4C9.2 31.7 8 29.2 8 27.5z" />
@@ -64,25 +54,31 @@
           <circle cx="24" cy="20" r="1.8" fill="currentColor" stroke="none" />
           <circle cx="31" cy="20" r="1.8" fill="currentColor" stroke="none" />
         </svg>
-        <p>← 选择或新建一个群</p>
-        <p class="small">发一条需求：默认全体成员各回一合；@显示名 点名子集；成员回复里 @ 他人会自动接力（带连击上限与封板）。</p>
+        <p>选择群聊或新建一个群</p>
+        <p class="small">自由讨论时可以随时补充要求。需要交叉评审和逐项决策时，请切换至「讨论」。</p>
       </div>
       <div id="view" hidden>
         <div id="head"></div>
         <div class="group-layout">
           <div class="group-main">
             <div id="board" class="board" role="log" aria-label="群聊消息流"></div>
+            <button id="latest" class="ghost" hidden>回到最新消息 ↓</button>
+            <div class="activity" hidden>
+              <span id="activity-label" role="status"></span>
+              <button type="button" class="ghost danger" id="stop-turn">停止本轮</button>
+            </div>
             <div id="mention-chips" class="mention-chips"></div>
             <div class="composer">
-              <textarea id="composer" aria-label="发布需求" placeholder="发布需求…（@显示名 可点名；Enter 发送，Shift+Enter 换行）"></textarea>
-              <button id="btn-send" class="primary">发送</button>
+              <textarea id="composer" aria-label="发布需求" rows="1" placeholder="发送消息，@ 指定成员"></textarea>
+              <button id="btn-send" class="primary" disabled>发送</button>
             </div>
+            <div id="compose-help" class="small muted">Enter 发送，Shift + Enter 换行</div>
           </div>
           <div class="group-side">
             <h3>成员 <span id="roster-count" class="muted small"></span></h3>
             <div id="roster" class="roster"></div>
             <details id="add-member">
-              <summary>拉人入群</summary>
+              <summary>添加成员</summary>
               <label>应用
                 <select id="am-app"></select>
               </label>
@@ -90,10 +86,13 @@
               <label>显示名（可空，默认自动）
                 <input id="am-label" type="text" placeholder="如：codex-2" />
               </label>
-              <label>env 脚本（JSON，可空；mock 联调用）
+              <label>角色（可选）
+                <input id="am-role" type="text" maxlength="2000" placeholder="如：检查兼容性与发布风险" />
+              </label>
+              <label id="am-env-row">模拟参数（仅 Mock，JSON）
                 <input id="am-env" type="text" placeholder='{"SUPER_MOCK_MENTIONS":"@甲"}' />
               </label>
-              <button id="am-add" class="ghost">＋ 拉入群聊</button>
+              <button id="am-add" class="ghost">添加至群聊</button>
               <button id="am-refresh-agents" type="button" class="ghost">检查更新</button>
             </details>
             <button id="btn-del-group" class="ghost danger del-group" type="button">解散群组</button>
@@ -105,23 +104,23 @@
         <label>群名称
           <input id="gf-name" type="text" placeholder="如：登录模块评审群" />
         </label>
-        <label>工作目录（全体成员共享；类似新建讨论的 cwd）
+        <label>工作目录（全体成员共享）
           <div class="cwd-row">
             <input id="gf-cwd" type="text" readonly placeholder="选择一个文件夹" />
             <button type="button" id="gf-pick">选择目录…</button>
           </div>
         </label>
-        <label>初始成员（可空，之后随时拉人）
+        <label>初始成员（可稍后添加）
           <div id="gf-members"></div>
           <div class="participant-actions">
             <button type="button" id="gf-add-member" class="ghost">＋ 添加成员</button>
             <button type="button" id="gf-refresh-agents" class="ghost">检查更新</button>
-            <span class="muted small">mock 为零模型调用的模拟成员，用于联调。</span>
+            <span class="muted small">Mock 仅模拟。工作台默认拒绝 ACP 额外授权请求，角色提示无法隔离文件访问。</span>
           </div>
         </label>
         <div id="gf-install-hint" class="install-hint" hidden></div>
         <div id="gf-warn" class="banner" hidden></div>
-        <button id="gf-create" class="primary">创建并接入检查（免费，不调用模型）</button>
+        <button id="gf-create" class="primary">创建并检查接入</button>
         <button id="gf-cancel" class="ghost">取消</button>
       </div>
     </section>
@@ -139,6 +138,7 @@
       </div>
     </div>
   </div>
+  <script src="/workbench.js"></script>
   <script src="/group.js"></script>
   <script>
     /* 主题开关：与 index.html 同一机制，不触碰 group.js 的任何绑定 */

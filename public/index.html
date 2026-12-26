@@ -25,36 +25,28 @@
         <path d="M6.2 2.8v10.4"/>
       </svg>
     </button>
-    <span class="brand-mark" aria-hidden="true">
-      <span class="brand-char">议</span>
-      <svg class="brand-orbit" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-        <circle cx="12" cy="12" r="2.6" />
-        <ellipse cx="12" cy="12" rx="9" ry="4.2" transform="rotate(-24 12 12)" />
-        <circle cx="19.2" cy="8" r="1.4" fill="currentColor" stroke="none" />
-      </svg>
-    </span>
-    <h1>Super Agent 工作台</h1>
-    <span class="muted">仅本机回环 · 来源校验 · 首期单场讨论</span>
+    <h1>Agent 协作台</h1>
     <div class="page-switch" role="group" aria-label="面板切换">
-      <button type="button" data-page="disc" aria-pressed="true">讨论</button>
       <button type="button" data-page="groups" aria-pressed="false">群聊</button>
+      <button type="button" data-page="disc" aria-pressed="true">讨论</button>
     </div>
     <div class="theme-switch" role="group" aria-label="界面主题">
-      <button type="button" id="theme-paper" aria-pressed="true">素纸</button>
-      <button type="button" id="theme-signal" aria-pressed="false">信号台</button>
+      <button type="button" id="theme-paper" aria-pressed="true">浅色</button>
+      <button type="button" id="theme-signal" aria-pressed="false">深色</button>
     </div>
   </header>
-  <div id="banner" class="banner" hidden style="margin: 8px 16px"></div>
+  <div role="status" id="banner" class="banner" hidden style="margin: 8px 16px"></div>
   <main>
     <aside>
       <button id="btn-new">＋ 新建讨论</button>
+      <h2 class="history-title">讨论记录</h2>
       <div id="disc-list"></div>
       <div class="muted small" id="legend">
-        保证边界：各应用能力不同（codex 可设 read-only；其他应用按实测能力如实展示）；
-        隔离未验证；扫描不保证找全敏感样例。
+        默认拒绝 ACP 额外授权请求。角色提示无法隔离文件访问，请勿提交密钥。
       </div>
     </aside>
     <section id="main">
+      <div id="load-status" role="status" hidden></div>
       <div id="empty" class="muted">
         <svg class="empty-icon" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
           <circle cx="24" cy="24" r="6.5" />
@@ -64,7 +56,7 @@
           <circle cx="32.8" cy="11.9" r="3.2" />
           <circle cx="38.3" cy="28.6" r="3.2" />
         </svg>
-        <p>← 选择或新建一场讨论</p>
+        <p>选择讨论或新建一场讨论</p>
         <p class="small">1–5 位 AI 应用围坐圆桌：提案 → 环形互评 → 修订 → 复核 → 综合 → 决策</p>
       </div>
       <div id="view" hidden>
@@ -74,7 +66,7 @@
         <div id="msg-area" hidden></div>
         <nav id="tabs"></nav>
         <div id="viewer"></div>
-        <div id="decisions"></div>
+        <div id="decisions" tabindex="-1"></div>
       </div>
       <div id="confirm-panel" hidden></div>
       <div id="new-form" hidden>
@@ -116,7 +108,7 @@
         <label class="check" id="nf-allow" hidden>
           <input type="checkbox" id="nf-allow-box" /> 我确认发送以上敏感内容
         </label>
-        <button id="nf-create">创建并接入检查（免费）</button>
+        <button id="nf-create">创建并检查接入</button>
         <button id="nf-cancel" class="ghost">取消</button>
       </div>
     </section>
@@ -134,6 +126,7 @@
       </div>
     </div>
   </div>
+  <script src="/workbench.js"></script>
   <script src="/app.js"></script>
   <script>
     /* 主题开关：切换 html[data-theme] 并记忆；不触碰 app.js 的任何绑定 */

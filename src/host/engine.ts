@@ -14,24 +14,21 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 
-declare const __PLUGIN_VERSION__: string | undefined
+// 开发时从 src/host、发布时从 lib 定位同一份 package.json。
+function packageRoot(): string {
+  const dir = dirname(fileURLToPath(import.meta.url))
+  return resolve(dir, basename(dir) === 'host' ? '../..' : '..')
+}
 
-/**
- * 插件版本解析：构建期 define（tsdown/rolldown）→ 运行时读包版本 → 'dev'。
- * 不能只信 define：rolldown 管线下 define 曾静默失效（产物保留标识符，运行时落
- * 'dev' → 首启下载被跳过）；package.json 是同一真源（config 的 define 也取自它），
- * 且 verify-deploy 会把它同步进 profile，任何安装形态都读得到。
- */
 function resolvePluginVersion(): string {
-  if (typeof __PLUGIN_VERSION__ !== 'undefined' && __PLUGIN_VERSION__) return __PLUGIN_VERSION__
   try {
     const pkg = JSON.parse(
-      readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'package.json'), 'utf8'),
+      readFileSync(join(packageRoot(), 'package.json'), 'utf8'),
     ) as { version?: string }
     if (typeof pkg.version === 'string' && pkg.version) return pkg.version
   } catch {
@@ -43,12 +40,11 @@ export const PLUGIN_VERSION: string = resolvePluginVersion()
 
 const REPO_SLUG = 'beyondgjc/dsh-agent-chat'
 /** 缓存根（可 DSH_AGENT_CHAT_CACHE 覆盖，测试/多实例隔离用） */
-export const ARTIFACT_CACHE_ROOT =
-  process.env.DSH_AGENT_CHAT_CACHE?.trim() || join(homedir(), '.dsh', 'cache', 'dsh-agent-chat')
+const defaultCacheRoot = join(homedir(), '.dsh', 'cache', 'dsh-agent-chat')
 
 /** 下载产物缓存目录（按插件版本隔离） */
 export function artifactCacheDir(): string {
-  return join(ARTIFACT_CACHE_ROOT, PLUGIN_VERSION)
+  return join(process.env.DSH_AGENT_CHAT_CACHE?.trim() || defaultCacheRoot, PLUGIN_VERSION)
 }
 
 export interface EngineSpawnResult {
@@ -76,28 +72,23 @@ export const downloadState: {
 let child: ChildProcess | null = null
 let lastError: string | null = null
 
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (err) {
-    return (err as NodeJS.ErrnoException)?.code === 'EPERM'
-  }
-}
-
 /** 快速探测一个 workbench 实例是否存活（/api/groups 200 即活） */
 export function probeWorkbench(base: string, timeoutMs = 1500): Promise<boolean> {
   const ctrl = new AbortController()
   const t = setTimeout(() => ctrl.abort(), timeoutMs)
-  return fetch(`${base}/api/groups`, { signal: ctrl.signal })
-    .then((r) => r.ok)
+  return fetch(`${base}/api/groups`, { signal: ctrl.signal, redirect: 'error' })
+    .then(async (r) => {
+      if (!r.ok) { await r.body?.cancel(); return false }
+      const json = await r.json() as { groups?: unknown }
+      return Array.isArray(json?.groups)
+    })
     .catch(() => false)
     .finally(() => clearTimeout(t))
 }
 
 /** 捆绑引擎 bundle 的绝对路径；不存在（构建时没找到私有仓库）返回 null */
 export function engineBundlePath(): string | null {
-  const p = join(dirname(fileURLToPath(import.meta.url)), 'engine.js')
+  const p = join(packageRoot(), 'lib', 'engine.js')
   return existsSync(p) ? p : null
 }
 
@@ -159,7 +150,15 @@ function spawnEngineAt(engineFile: string, publicDir: string): EngineSpawnResult
         windowsHide: true,
       })
     }
-    child.on('exit', () => {
+    const owned = child
+    owned.once('error', (err) => {
+      if (child !== owned) return
+      lastError = err.message
+      child = null
+    })
+    owned.once('exit', (code) => {
+      if (child !== owned) return
+      if (code !== 0) lastError = '引擎意外退出，退出码 ' + (code ?? '未知')
       child = null
     })
     lastError = null
@@ -173,7 +172,8 @@ function spawnEngineAt(engineFile: string, publicDir: string): EngineSpawnResult
 
 export function killEngine(): void {
   if (!child) return
-  const pid = child.pid
+  const owned = child
+  const pid = owned.pid
   try {
     if (process.platform === 'win32' && pid) {
       // child.kill() 在 Windows 是 TerminateProcess：引擎进程内的善后（server.close →
@@ -184,6 +184,8 @@ export function killEngine(): void {
         stdio: 'ignore',
         windowsHide: true,
         detached: true,
+      }).once('error', () => { owned.kill() }).once('exit', (code) => {
+        if (code !== 0 && owned.exitCode == null) owned.kill()
       }).unref()
     } else {
       child.kill() // POSIX：SIGTERM → 引擎 main 的优雅关闭（关 runner、清 portfile）
@@ -212,9 +214,11 @@ export function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms))
 }
 
-async function waitReady(resolveBase: () => Promise<string>, tries = 60): Promise<boolean> {
+async function waitReady(resolveBase: () => Promise<string>, signal?: AbortSignal, tries = 60): Promise<boolean> {
   for (let i = 0; i < tries; i++) {
+    if (signal?.aborted || !child) return false
     await sleep(333)
+    if (signal?.aborted) return false
     if (await probeWorkbench(await resolveBase())) return true
   }
   return false
@@ -226,15 +230,12 @@ interface ArtifactManifest {
   size: number
 }
 
-/** 带超时的 fetch（CN→GitHub 长悬挂实测：无超时 = 引导层永远 0%） */
-async function fetchWithTimeout(url: string, timeoutMs: number): Promise<Response> {
-  const ctrl = new AbortController()
-  const t = setTimeout(() => ctrl.abort(), timeoutMs)
-  try {
-    return await fetch(url, { signal: ctrl.signal })
-  } finally {
-    clearTimeout(t)
-  }
+const MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
+
+function validateManifest(m: ArtifactManifest): void {
+  if (!m || m.version !== PLUGIN_VERSION) throw new Error('引擎清单版本不匹配')
+  if (!/^[a-f0-9]{64}$/.test(m.sha256)) throw new Error('引擎清单 SHA256 缺失或格式无效')
+  if (!Number.isSafeInteger(m.size) || m.size < 1 || m.size > MAX_ARCHIVE_BYTES) throw new Error('引擎清单大小无效')
 }
 
 const DL_ATTEMPTS = 3
@@ -248,7 +249,7 @@ export async function downloadEngineArtifact(
   baseUrl = `https://github.com/${REPO_SLUG}/releases/download/v${PLUGIN_VERSION}`,
 ): Promise<void> {
   const cache = artifactCacheDir()
-  mkdirSync(cache, { recursive: true })
+  mkdirSync(dirname(cache), { recursive: true })
   downloadState.phase = 'downloading'
   downloadState.error = null
   downloadState.received = 0
@@ -259,7 +260,7 @@ export async function downloadEngineArtifact(
   let lastErr: unknown = null
   for (let attempt = 1; attempt <= DL_ATTEMPTS && !manifest; attempt++) {
     try {
-      const mResp = await fetchWithTimeout(`${baseUrl}/engine-manifest.json`, MANIFEST_TIMEOUT_MS)
+      const mResp = await fetch(`${baseUrl}/engine-manifest.json`, { signal: AbortSignal.timeout(MANIFEST_TIMEOUT_MS) })
       if (!mResp.ok) throw new Error(`清单获取失败：HTTP ${mResp.status}`)
       manifest = (await mResp.json()) as ArtifactManifest
     } catch (err) {
@@ -272,7 +273,8 @@ export async function downloadEngineArtifact(
       `${String((lastErr as Error)?.message ?? lastErr)}（重试 ${DL_ATTEMPTS} 次未成功）`,
     )
   }
-  downloadState.total = manifest.size || 0
+  validateManifest(manifest)
+  downloadState.total = manifest.size
   downloadState.file = 'engine-artifact.zip'
 
   // 2) zip（3 次尝试；读流 20s 无进展即断重试）
@@ -285,6 +287,7 @@ export async function downloadEngineArtifact(
       idleTimer = setTimeout(() => ctrl.abort(), ZIP_IDLE_TIMEOUT_MS)
     }
     try {
+      armIdle()
       const resp = await fetch(`${baseUrl}/engine-artifact.zip`, { signal: ctrl.signal })
       if (!resp.ok) throw new Error(`引擎下载失败：HTTP ${resp.status}`)
       const chunks: Buffer[] = []
@@ -295,12 +298,14 @@ export async function downloadEngineArtifact(
           const { done, value } = await reader.read()
           if (done) break
           armIdle()
+          if (downloadState.received + value.length > manifest.size) throw new Error('引擎文件超过声明大小')
           chunks.push(Buffer.from(value))
           downloadState.received += value.length
         }
       }
       zipBuf = Buffer.concat(chunks)
     } catch (err) {
+      ctrl.abort()
       lastErr = err
       downloadState.received = 0
       if (attempt < DL_ATTEMPTS) await sleep(1500 * attempt)
@@ -316,22 +321,55 @@ export async function downloadEngineArtifact(
 
   downloadState.phase = 'verifying'
   const got = createHash('sha256').update(zipBuf).digest('hex')
-  if (manifest.sha256 && got !== manifest.sha256) throw new Error('引擎 artifact SHA256 不匹配')
+  if (zipBuf.length !== manifest.size || got !== manifest.sha256) throw new Error('引擎 artifact SHA256 不匹配')
   const AdmZip = (await import('adm-zip')).default
-  new AdmZip(zipBuf).extractAllTo(cache, true)
-  // manifest 落盘进缓存：cacheValid 以它判完整性；engine-entry 以它自报版本
-  // （zip 内不含 manifest——历史上只用于校验后即弃，缓存层与版本接管全部失灵）
-  writeFileSync(join(cache, 'engine-manifest.json'), JSON.stringify(manifest), 'utf8')
-  downloadState.phase = 'done'
+  const archive = new AdmZip(zipBuf)
+  const staging = mkdtempSync(cache + '.stage-')
+  try {
+    let expanded = 0
+    const names = new Set<string>()
+    for (const entry of archive.getEntries()) {
+      if (entry.isDirectory) continue
+      const name = entry.entryName
+      if (!/^(engine\.js|mock-agent\.mjs|public\/[a-zA-Z0-9_-]+\.(?:js|html|css))$/.test(name) ||
+          names.has(name.toLowerCase()) || relative(staging, resolve(staging, name)).startsWith('..')) {
+        throw new Error('引擎压缩包包含未支持的文件或重复路径')
+      }
+      names.add(name.toLowerCase())
+      expanded += entry.header.size
+      if (expanded > MAX_ARCHIVE_BYTES * 3) throw new Error('引擎解压大小超限')
+      const to = join(staging, name)
+      mkdirSync(dirname(to), { recursive: true })
+      writeFileSync(to, entry.getData(), { flag: 'wx' })
+    }
+    writeFileSync(join(staging, 'engine-manifest.json'), JSON.stringify(manifest), 'utf8')
+    if (!cacheValid(staging)) throw new Error('引擎文件不完整')
+    // 同版本有效目录可能还在被另一进程使用。仅替换残缺缓存，失败时恢复原目录。
+    if (!cacheValid(cache)) {
+      const backup = staging + '.old'
+      if (existsSync(cache)) renameSync(cache, backup)
+      try { renameSync(staging, cache) }
+      catch (error) {
+        if (existsSync(backup) && !existsSync(cache)) renameSync(backup, cache)
+        throw error
+      }
+      rmSync(backup, { recursive: true, force: true })
+    }
+    downloadState.phase = 'done'
+  } finally {
+    rmSync(staging, { recursive: true, force: true })
+  }
 }
 
-/** 缓存目录是否是一份解压完整的产物 */
 function cacheValid(cache: string): boolean {
-  return (
-    existsSync(join(cache, 'engine.js')) &&
-    existsSync(join(cache, 'engine-manifest.json')) &&
-    existsSync(join(cache, 'public', 'app.js'))
-  )
+  try {
+    validateManifest(JSON.parse(readFileSync(join(cache, 'engine-manifest.json'), 'utf8')))
+    const needsShared = ['public/group.html', 'public/index.html'].some((name) =>
+      readFileSync(join(cache, name), 'utf8').includes('workbench.js'))
+    if (needsShared && !existsSync(join(cache, 'public/workbench.js'))) return false
+    return ['engine.js', 'mock-agent.mjs', 'public/app.js', 'public/group.js', 'public/group.html',
+      'public/index.html', 'public/style.css'].every((name) => existsSync(join(cache, name)))
+  } catch { return false }
 }
 
 /** 引擎进程存活实例的版本（portfile.version；v0.2.7 前的旧引擎无此字段 → null） */
@@ -351,20 +389,26 @@ export function portfileEngineVersion(): string | null {
 /**
  * 确保有可用实例：探测存活 → 捆绑副本 → 下载缓存 → 首启下载 → 放弃。
  * 探测复用带版本比对：存活实例版本 ≠ 插件期望版本时——**旧引擎继续服役**（面板
- * 不中断），新引擎在后台下载，下次 DSH 启动由 engine-entry 的版本守卫接管。
+ * 不中断），新引擎在后台下载，待旧实例退出后再启用。
  * （v0.2.19 教训：升级期不保留旧引擎服役 = 网络一抖面板全砖。）
  * 返回最终是否探测到存活实例；失败信息在 engineStatus().lastError / downloadState。
  */
 export async function ensureEngine(
   resolveBase: () => Promise<string>,
+  signal?: AbortSignal,
 ): Promise<{ live: boolean; spawned: boolean }> {
-  if (await probeWorkbench(await resolveBase())) {
+  const live = await probeWorkbench(await resolveBase())
+  if (signal?.aborted) return { live: false, spawned: false }
+  if (live) {
     const liveVer = portfileEngineVersion()
     if (!liveVer || liveVer === PLUGIN_VERSION) return { live: true, spawned: false }
-    // 版本不匹配：旧引擎继续服役，新引擎后台下载（缓存就绪后下次启动接管）
-    lastError = `存活引擎 v${liveVer}，插件期望 v${PLUGIN_VERSION}——新引擎后台下载中，下次启动接管`
+    // 版本不匹配：旧引擎继续服役，新引擎后台下载（不强制关闭其他进程）
+    lastError = `存活引擎 v${liveVer}，插件期望 v${PLUGIN_VERSION}。待旧引擎退出后重启 DSH 以切换版本`
     if (!cacheValid(artifactCacheDir())) {
-      void downloadEngineArtifact().catch(() => {})
+      void downloadEngineArtifact().catch((err) => {
+        downloadState.phase = 'failed'
+        downloadState.error = String(err)
+      })
     }
     return { live: true, spawned: false }
   }
@@ -373,7 +417,8 @@ export async function ensureEngine(
   const bundled = engineBundlePath()
   if (bundled) {
     spawnEngineAt(bundled, join(dirname(bundled), '..', 'public'))
-    if (await waitReady(resolveBase)) return { live: true, spawned: true }
+    if (await waitReady(resolveBase, signal)) return { live: true, spawned: true }
+    if (signal?.aborted) return { live: false, spawned: true }
     killEngine()
   }
 
@@ -382,7 +427,8 @@ export async function ensureEngine(
   const cacheEngine = join(cache, 'engine.js')
   if (cacheValid(cache) && existsSync(cacheEngine)) {
     spawnEngineAt(cacheEngine, join(cache, 'public'))
-    if (await waitReady(resolveBase)) return { live: true, spawned: true }
+    if (await waitReady(resolveBase, signal)) return { live: true, spawned: true }
+    if (signal?.aborted) return { live: false, spawned: true }
     killEngine()
   }
 
@@ -390,9 +436,12 @@ export async function ensureEngine(
   if (PLUGIN_VERSION !== 'dev') {
     try {
       await downloadEngineArtifact()
+      if (signal?.aborted) return { live: false, spawned: false }
       spawnEngineAt(join(cache, 'engine.js'), join(cache, 'public'))
-      if (await waitReady(resolveBase)) return { live: true, spawned: true }
-      lastError = '引擎启动超时（20s）'
+      if (await waitReady(resolveBase, signal)) return { live: true, spawned: true }
+      if (signal?.aborted) return { live: false, spawned: true }
+      killEngine()
+      lastError ??= '引擎启动超时'
     } catch (err) {
       lastError = String((err as Error)?.message ?? err)
       downloadState.phase = 'failed'

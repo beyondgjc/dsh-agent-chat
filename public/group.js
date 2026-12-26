@@ -8,12 +8,21 @@ const DEFAULT_MOCK_AGENT = { kind: "mock", label: "mock（模拟，零模型调�
 
 const state = {
   connFail: false,
+  request: 0,
+  listRequest: 0,
+  switching: false,
+  visible: true,
   retryMs: null,
   groups: [],
   currentId: null,
   record: null,
   board: [],
   inFlight: [],
+  queued: [],
+  drafts: new Map(),
+  sending: new Set(),
+  adding: new Set(),
+  cancelling: new Set(),
   boardAfter: 0, // Tier 0 增量轮询游标：本地已收到的最大 seq
   memberConfigs: [],
   lastListFp: null,
@@ -64,9 +73,7 @@ function initLayoutToggles() {
   }
 }
 
-function esc(s) {
-  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-}
+const esc = Workbench.escape;
 
 /* 结构性图标统一走内联 SVG（零依赖，不用 emoji 充当图标） */
 const FOLDER_ICON = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M1.8 4.6a1.8 1.8 0 0 1 1.8-1.8h3.1l1.7 1.9h4a1.8 1.8 0 0 1 1.8 1.8v5.9a1.8 1.8 0 0 1-1.8 1.8H3.6a1.8 1.8 0 0 1-1.8-1.8z" stroke-linejoin="round"/></svg>`;
@@ -77,7 +84,8 @@ async function api(path, opts = {}) {
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const r = await fetch(path, { ...rest, signal: ctrl.signal });
-    const body = await r.json().catch(() => ({}));
+    const body = await r.json();
+    if (r.status === 401) throw new Error("登录已失效，请从 DSH 重新打开协作台。");
     if (!r.ok) {
       const err = new Error(body.error || `HTTP ${r.status}`);
       err.body = body;
@@ -105,24 +113,7 @@ function showBanner(msg, kind = "warn") {
   showBanner.timer = setTimeout(() => { el.hidden = true; }, 6000);
 }
 
-function uiConfirm(message) {
-  return new Promise((resolve) => {
-    const overlay = document.createElement("div");
-    overlay.className = "uiconfirm-overlay";
-    overlay.innerHTML = `
-      <div class="uiconfirm-panel">
-        <div class="uiconfirm-msg">${esc(message)}</div>
-        <div class="pk-actions">
-          <span style="flex:1"></span>
-          <button class="ghost" data-no>取消</button>
-          <button class="primary" data-yes>确定</button>
-        </div>
-      </div>`;
-    overlay.querySelector("[data-no]").addEventListener("click", () => { overlay.remove(); resolve(false); });
-    overlay.querySelector("[data-yes]").addEventListener("click", () => { overlay.remove(); resolve(true); });
-    document.body.appendChild(overlay);
-  });
-}
+const uiConfirm = Workbench.confirm;
 
 function fmtTime(iso) {
   try { return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }); } catch { return ""; }
@@ -142,7 +133,9 @@ function firstChar(label) {
 /* ---------------- 群列表 ---------------- */
 
 async function refreshList() {
+  const request = ++state.listRequest;
   const d = await api("/api/groups");
+  if (request !== state.listRequest) return;
   const fp = JSON.stringify([d.groups, state.currentId]);
   if (fp === state.lastListFp) return;
   state.lastListFp = fp;
@@ -151,10 +144,10 @@ async function refreshList() {
   el.innerHTML = state.groups
     .map(
       (g) => `
-    <div class="disc-item ${g.id === state.currentId ? "sel" : ""}${g.closedAt ? " closed" : ""}" data-id="${esc(g.id)}">
+    <button type="button" class="disc-item ${g.id === state.currentId ? "sel" : ""}${g.closedAt ? " closed" : ""}" data-id="${esc(g.id)}">
       <div><strong>${esc(g.name)}</strong></div>
       <div class="muted small">成员 ${g.activeMembers} · 消息 ${g.messageSeq}${g.closedAt ? " · 已关闭" : ""}</div>
-    </div>`,
+    </button>`,
     )
     .join("");
   for (const node of el.querySelectorAll(".disc-item")) {
@@ -168,84 +161,134 @@ async function refreshList() {
 /* ---------------- 群详情 ---------------- */
 
 async function openGroup(id, { silent = false } = {}) {
+  if (!id || (silent && (state.currentId !== id || state.switching || $("#view").hidden))) return;
+  const version = ++state.request;
+  const after = silent ? state.boardAfter : 0;
+  clearTimeout(state.timer);
+  if (!silent) {
+    state.switching = true;
+    $("#load-status").textContent = "正在打开群聊…";
+    $("#load-status").hidden = false;
+    $("#view").inert = true;
+  }
   try {
-    // Tier 0 增量轮询：静默轮询只拉 seq>游标 的增量（冷开/切换全量）；缺口或回档时全量重拉兜底
-    if (!silent) state.boardAfter = 0;
-    const afterQ = silent && state.boardAfter > 0 ? `?after=${state.boardAfter}` : "";
-    let d = await api(`/api/groups/${id}${afterQ}`);
-    let full = !silent;
-    if (silent) {
-      const top = Number.isFinite(d.topSeq) ? d.topSeq : state.boardAfter + d.board.length;
-      if (top !== state.boardAfter + d.board.length) {
-        d = await api(`/api/groups/${id}`);
-        full = true;
-      }
+    const d = await api(`/api/groups/${encodeURIComponent(id)}${after ? "?after=" + after : ""}`);
+    if (version !== state.request) return;
+    let data = d;
+    let board = after && !d.board.length ? state.board : Workbench.mergeBoard(after ? state.board : [], d.board);
+    if (after && (d.topSeq < after || (d.topSeq != null && d.topSeq !== board.at(-1)?.seq) ||
+      d.board.some((m, i) => m.seq !== after + i + 1))) {
+      data = await api(`/api/groups/${encodeURIComponent(id)}`);
+      board = Workbench.mergeBoard([], data.board);
     }
-    const c = await api(`/api/groups/${id}/configs`).catch(() => ({ configs: [] }));
+    if (version !== state.request) return;
     markConnOk();
-    state.memberConfigs = c.configs ?? [];
-    if (full) {
-      state.board = d.board;
-      state.boardAfter = d.topSeq ?? d.board.reduce((m, x) => Math.max(m, x.seq), 0);
-    } else if (d.board.length) {
-      const merged = state.board.concat(d.board);
-      merged.sort((a, b) => a.seq - b.seq);
-      state.board = merged;
-      state.boardAfter = Math.max(state.boardAfter, d.topSeq ?? 0);
+    const previous = state.currentId;
+    const full = !after || data !== d;
+    state.board = board;
+    state.boardAfter = board.at(-1)?.seq ?? 0;
+    state.currentId = id;
+    state.record = data.record;
+    state.inFlight = data.inFlight ?? [];
+    state.queued = data.queued ?? [];
+    state.canCancel = Array.isArray(data.queued);
+    if (id !== previous) {
+      state.configError = false;
+      state.memberConfigs = [];
+      $("#composer").value = state.drafts.get(id) ?? "";
+      $("#am-label").value = $("#am-env").value = $("#am-role").value = "";
+      $("#add-member").open = false;
+      renderAgentHint();
     }
-    const boardKey = `${state.board.length}:${state.board.map((m) => m.seq).join(",")}`;
-    const rosterKey = JSON.stringify([d.record.members, d.inFlight]);
-    const headKey = JSON.stringify([d.record.name, d.record.cwd, d.record.closedAt]);
+    const headKey = JSON.stringify([data.record.name, data.record.cwd, data.record.closedAt, data.record.members.length]);
     if (!silent) {
       $("#empty").hidden = true;
       $("#view").hidden = false;
       $("#new-form").hidden = true;
-      state.currentId = id;
+      if (matchMedia("(max-width: 680px)").matches) { asideFolded = "1"; applyAsideFold(); }
+      if (matchMedia("(max-width: 830px)").matches) rosterFolded = "1";
       try { sessionStorage.setItem("wbLastGroup", id); } catch {}
       state.lastBoardKey = null;
       state.lastRosterKey = null;
       state.lastHeadKey = null;
     }
-    state.record = d.record;
-    state.inFlight = d.inFlight;
     if (headKey !== state.lastHeadKey) {
       state.lastHeadKey = headKey;
       renderHead();
     }
-    if (boardKey !== state.lastBoardKey) {
-      state.lastBoardKey = boardKey;
-      renderBoard();
+    if (full || board.length !== state.lastBoardKey) {
+      state.lastBoardKey = board.length;
+      renderBoard(full, !silent);
     }
-    if (rosterKey !== state.lastRosterKey) {
-      state.lastRosterKey = rosterKey;
-      renderRoster();
-      renderMentionChips(); // @chips 的可点名对象 = 在群成员，随成员变化刷新（拉人/踢出后）
-    }
+    renderActivity();
+    updateRoster();
     refreshList().catch(() => {});
-    schedulePoll();
+    // 配置探测独立完成，不能延后消息或阻塞停止操作。
+    if (!state.record.closedAt && state.record.members.some((m) => !m.leftAt && m.appId !== "mock")) {
+      api(`/api/groups/${encodeURIComponent(id)}/configs`).then((c) => {
+        if (version !== state.request) return;
+        state.memberConfigs = c.configs ?? [];
+        state.configError = false;
+        updateRoster();
+      }).catch(() => {
+        if (version !== state.request) return;
+        state.configError = true;
+        updateRoster();
+      });
+    }
   } catch (err) {
+    if (version !== state.request) return;
     if (!silent) showBanner(`加载失败：${err.message}`);
-    else markConnFail(); // 自愈：不清游标、退避重试（恢复后原样回到当前群）
+    else markConnFail();
+  } finally {
+    if (version === state.request) {
+      state.switching = false;
+      $("#load-status").hidden = true;
+      $("#view").inert = false;
+      updateComposer();
+      schedulePoll();
+    }
   }
+}
+
+function updateRoster() {
+  const key = JSON.stringify([state.record.members, state.record.closedAt, state.inFlight,
+    state.queued, state.memberConfigs, state.configError]);
+  if (state.lastRosterKey === key) return;
+  state.lastRosterKey = key;
+  renderRoster();
+  renderMentionChips();
 }
 
 function schedulePoll() {
   clearTimeout(state.timer);
-  if (!state.currentId) return;
+  if (!state.currentId || state.switching || $("#view").hidden) return;
   // 常驻 iframe 切走（document.hidden）降频 30s；连接故障期退避重试；正常期原节奏
   const delay = state.connFail
     ? (state.retryMs ?? 1000)
-    : document.hidden
+    : document.hidden || !state.visible
       ? 30000
-      : state.inFlight.length > 0
+      : state.inFlight.length > 0 || state.queued.length > 0
         ? 1500
         : 5000;
   state.timer = setTimeout(() => openGroup(state.currentId, { silent: true }), delay);
 }
 
 // 回到前台立即拉一次并恢复原节奏（keep-alive 下面板切走期间轮询已降频）
+Workbench.init({
+  refresh: () => loadAgentKinds(true),
+  post, notify: showBanner,
+  visibility(visible) {
+    if (state.visible === visible) return;
+    state.visible = visible;
+    if (visible && state.currentId && !state.switching && !$("#view").hidden)
+      openGroup(state.currentId, { silent: true });
+    else schedulePoll();
+  },
+});
+
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && state.currentId) {
+  if (!document.hidden && state.visible && state.currentId && !$("#view").hidden) {
     clearTimeout(state.timer);
     openGroup(state.currentId, { silent: true });
   }
@@ -271,13 +314,11 @@ function markConnOk() {
 
 function renderHead() {
   const r = state.record;
-  const active = r.members.filter((m) => !m.leftAt).length;
   $("#head").innerHTML = `
     <div class="group-head-row">
       <h2>${esc(r.name)}</h2>
-      <span class="badge ${r.closedAt ? "bad" : "ok"}">${r.closedAt ? "已关闭" : "进行中"}</span>
-      <span class="muted small">目录：${esc(r.cwd)}</span>
-      <span class="muted small">成员 ${active}</span>
+      <span class="badge" id="group-status"></span>
+      <span class="muted small group-path" title="${esc(r.cwd)}">${FOLDER_ICON} ${esc(r.cwd)}</span>
       <span class="spacer"></span>
       <button id="btn-roster" class="ghost" aria-expanded="true" title="折叠/展开成员栏">成员 <span id="btn-roster-label"></span><span class="chev" aria-hidden="true">›</span></button>
     </div>`;
@@ -305,6 +346,7 @@ function renderMentionChips() {
     b.addEventListener("click", () => {
       const ta = $("#composer");
       ta.value = `${ta.value}${ta.value && !ta.value.endsWith(" ") ? " " : ""}@${b.dataset.mention} `;
+      ta.dispatchEvent(new Event("input"));
       ta.focus();
     });
   }
@@ -312,47 +354,79 @@ function renderMentionChips() {
 
 const STALE_ICON = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M8 2.6 14.6 13.4H1.4z" stroke-linejoin="round"/><path d="M8 6.6v3" stroke-linecap="round"/><circle cx="8" cy="11.6" r="0.9" fill="currentColor" stroke="none"/></svg>`;
 
-/* 在途回合的"正在回复"提示：谁在打字一眼可见 */
-function typingHtml() {
-  const labels = state.record.members
-    .filter((m) => !m.leftAt && state.inFlight.includes(m.episodeId))
-    .map((m) => esc(m.label));
-  if (!labels.length) return "";
-  return `<div class="typing" role="status"><span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>${labels.join("、")} 正在回复…</div>`;
+function renderActivity() {
+  const label = (id) => state.record.members.find((m) => m.episodeId === id)?.label ?? id;
+  const parts = [];
+  if (state.inFlight.length) parts.push("正在处理 · " + state.inFlight.map(label).join("、"));
+  if (state.queued.length) parts.push("等待中 · " + state.queued.map(label).join("、"));
+  const busy = parts.length > 0;
+  const status = $("#group-status");
+  status.textContent = state.record.closedAt ? "已关闭" : busy ? "协作中" : "空闲";
+  status.className = "badge " + (busy ? "run" : "");
+  $(".activity").hidden = !busy;
+  $("#activity-label").textContent = parts.join("　");
+  const stop = $("#stop-turn");
+  stop.hidden = !state.canCancel;
+  stop.disabled = state.cancelling.has(state.currentId);
+  stop.textContent = stop.disabled ? "停止中…" : "停止本轮";
 }
 
-function renderBoard() {
+async function stopTurn() {
+  const id = state.currentId;
+  if (!id || state.cancelling.has(id) || state.switching) return;
+  state.cancelling.add(id);
+  renderActivity();
+  try {
+    const d = await post(`/api/groups/${id}/cancel`, {}, { timeoutMs: 60_000 });
+    if (id === state.currentId) showBanner(
+      `确认取消 ${d.cancelled}，清除排队 ${d.discarded}。` +
+      (d.unconfirmed ? `另有 ${d.unconfirmed} 个任务未确认停止，请核对外部应用。` : "可继续发言。"),
+      d.unconfirmed ? "warn" : "ok");
+  } catch (err) {
+    if (id === state.currentId) showBanner("停止未确认，请核对成员状态。" + err.message);
+  } finally {
+    state.cancelling.delete(id);
+    if (id === state.currentId && state.record) {
+      renderActivity();
+      await openGroup(id, { silent: true });
+    }
+  }
+}
+
+function messageHtml(m) {
+  const isUser = m.author.kind === "user";
+  const isSys = m.author.kind === "system";
+  const who = isUser ? (m.author.via ? "经 " + m.author.via + " 转发" : "我") :
+    isSys ? "系统" : (m.author.label ?? m.author.episodeId ?? "成员");
+  const origin = Number.isSafeInteger(m.basedOn) && m.basedOn > 0
+    ? `<button class="ghost reference" data-ref="${m.basedOn}" title="查看回复所依据的最后一条消息">基于 #${m.basedOn}</button>` : "";
+  const content = Workbench.markdown(m.text, m.mentions);
+  const long = m.text.length > 1800 || m.text.split("\n").length > 32;
+  const body = long ? `<details><summary>${esc(m.text.slice(0, 68))}…（${m.text.length} 字）</summary>${content}</details>` : content;
+  const tag = m.stale ? `<span class="stale-tag" title="生成期间有其他成员发言，未包含在本次上下文中">${STALE_ICON}未读到新发言</span>` : "";
+  return `<article id="msg-${m.seq}" class="bubble ${esc(m.author.kind)}" tabindex="-1" style="--mh:${hueOf(m.author.label)}">
+    ${isSys ? "" : avatarHtmlFor(m, isUser)}
+    <div class="body"><div class="who">${esc(who)} <span class="meta">#${m.seq} · ${fmtTime(m.at)}</span>${origin}${tag}</div>
+    <div class="txt markdown">${body}</div></div></article>`;
+}
+
+function atBottom(el) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+}
+
+function renderBoard(full, switched) {
   const el = $("#board");
-  const activeLabels = state.record.members.filter((m) => !m.leftAt).map((m) => m.label);
-  /* 仅当用户本就贴近底部时才跟随滚动，避免轮询渲染打断回看历史 */
-  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 90;
-  el.innerHTML = state.board.length
-    ? state.board
-        .map((m) => {
-          const isUser = m.author.kind === "user";
-          const isSys = m.author.kind === "system";
-          const who =
-            isUser
-              ? m.author.via
-                ? `用户（经 ${esc(m.author.via)}）`
-                : "用户"
-              : isSys
-                ? "系统"
-                : esc(m.author.label ?? m.author.episodeId ?? "?");
-          let text = esc(m.text);
-          for (const label of activeLabels) {
-            text = text.split(`@${esc(label)}`).join(`<span class="at">@${esc(label)}</span>`);
-          }
-          const staleTag = m.stale
-            ? `<div class="stale-tag">${STALE_ICON}<span>基于旧版面：发送时版面已有新消息</span></div>`
-            : "";
-          const avatar = isSys ? "" : avatarHtmlFor(m, isUser);
-          const hueStyle = !isSys && !isUser ? ` style="--mh:${hueOf(m.author.label)}"` : "";
-          return `<div class="bubble ${esc(m.author.kind)}"${hueStyle}>${avatar}<div class="body"><div class="who">${who}<span class="meta">#${m.seq} · ${fmtTime(m.at)}</span></div><div class="txt">${text}</div>${staleTag}</div></div>`;
-        })
-        .join("") + typingHtml()
-    : `<div class="board-empty">尚无消息——发布第一条需求，全体成员将各回一合。</div>`;
-  if (nearBottom) el.scrollTop = el.scrollHeight;
+  const follow = switched || atBottom(el);
+  const offset = el.scrollTop;
+  const last = full ? 0 : el.querySelectorAll("article").length;
+  if (last === 0) el.replaceChildren();
+  if (!state.board.length) {
+    el.innerHTML = '<div class="board-empty">发起讨论，所有在群成员都可以回复。<br>也可以 @ 一位成员单独提问。</div>';
+  } else {
+    el.insertAdjacentHTML("beforeend", state.board.slice(last).map(messageHtml).join(""));
+  }
+  el.scrollTop = follow ? el.scrollHeight : offset;
+  $("#latest").hidden = follow;
 }
 
 function avatarHtmlFor(m, isUser) {
@@ -361,6 +435,8 @@ function avatarHtmlFor(m, isUser) {
 }
 
 function renderRoster() {
+  const id = state.record.id;
+  const isCurrent = () => id === state.currentId && !state.switching && !$("#view").hidden;
   const el = $("#roster");
   const active = state.record.members.filter((m) => !m.leftAt).length;
   const count = $("#roster-count");
@@ -370,18 +446,19 @@ function renderRoster() {
   el.innerHTML = state.record.members
     .map((m) => {
       const inFlight = state.inFlight.includes(m.episodeId);
-      const status = m.needsAuth
+      const status = m.needsAuth && !m.leftAt
         ? `<span class="badge warn" title="该应用要求登录认证（ACP auth_required）">需要登录</span>`
         : m.leftAt
         ? `<span class="badge ${m.needsReview ? "warn" : ""}"${m.needsReview ? ' title="在途回合取消未确认，待核对"' : ""}>${m.needsReview ? "已移出·待核对" : "已移出"}</span>`
         : inFlight
           ? `<span class="badge run">回合中…</span>`
-          : `<span class="badge ok">在群</span>`;
+          : state.queued.includes(m.episodeId) ? `<span class="badge run">排队中</span>`
+          : `<span class="badge">${m.needsReview ? "待核对" : m.sessionId ? "已有会话" : "未建会话"}</span>`;
       const kick = !m.leftAt && !state.record.closedAt
-        ? `<button type="button" class="ghost" data-kick="${esc(m.episodeId)}" data-label="${esc(m.label)}">踢出</button>`
+        ? `<button type="button" class="ghost" data-kick="${esc(m.episodeId)}" data-label="${esc(m.label)}">移除</button>`
         : "";
       // ACP 认证门（terminal 型）：打开登录终端 + 完成后清除重试
-      const authBtns = m.needsAuth && !state.record.closedAt
+      const authBtns = m.needsAuth && !m.leftAt && !state.record.closedAt
         ? `<button type="button" class="ghost" data-auth-launch="${esc(m.episodeId)}">打开登录向导</button>
            <button type="button" class="ghost" data-auth-clear="${esc(m.episodeId)}">已登录，重试</button>`
         : "";
@@ -395,17 +472,17 @@ function renderRoster() {
       const cfgEntry = (state.memberConfigs || []).find((x) => x.episodeId === m.episodeId);
       const cfg = cfgEntry && cfgEntry.config;
       let tierRow = "";
-      if (!m.leftAt && m.appId !== "mock") {
+      if (!state.record.closedAt && !m.leftAt && m.appId !== "mock") {
         const enforceable = !!cfgEntry?.readonlyEnforceable;
         const discovered = !!cfgEntry && !!cfgEntry.config;
         // 只在真实发现过才宣称软/硬：引擎换代后发现缓存清零、尚未重接时不下结论
-        const roLabel = discovered && !enforceable ? "只读（软约束）" : "只读";
+        const roLabel = discovered && !enforceable ? "只读（仅提示）" : discovered ? "只读（协议模式）" : "只读（能力待确认）";
         const sel = (kind, opts) =>
-          `<select class="tier" data-ep="${esc(m.episodeId)}" data-kind="${kind}" style="font-size:11.5px;width:100%;min-width:0">${opts}</select>`;
+          `<select class="tier" aria-label="${esc(m.label)} ${({model:"模型",reasoning:"思考强度",mode:"读写模式"})[kind]}" data-ep="${esc(m.episodeId)}" data-kind="${kind}" style="font-size:11.5px;width:100%;min-width:0">${opts}</select>`;
         const rows = [];
         if (!discovered) {
           // 后台重接已由 /configs 触发（connecting 去重）；冷适配器数十秒内自动补齐
-          rows.push(`<p class="muted" style="font-size:11px;margin:0 0 2px">档位发现中——适配器接入后自动出现模型/思考档</p>`);
+          rows.push(`<p class="muted" style="font-size:11px;margin:0 0 2px">${state.configError ? "档位暂不可用，正在重试" : "正在检查可用档位…"}</p>`);
         }
         if (cfg && cfg.modelConfigId) {
           rows.push(
@@ -431,7 +508,7 @@ function renderRoster() {
         <span class="avatar sm" aria-hidden="true">${firstChar(m.label)}</span>
         <div class="grow">
           <div class="mr-top"><strong>${esc(m.label)}</strong>${status}<span class="mr-actions">${authBtns}${kick}${readd}</span></div>
-          <div class="muted small">${esc(m.episodeId)} · ${esc(m.appId)}</div>
+          <div class="muted small">${esc(m.appId)}${m.role ? " · " + esc(m.role) : ""}</div>
           ${tierRow}
         </div>
       </div>`;
@@ -440,44 +517,48 @@ function renderRoster() {
   for (const sel of el.querySelectorAll("select.tier")) {
     sel.addEventListener("change", async () => {
       const ep = sel.dataset.ep;
-      const val = (kind) => el.querySelector(`select.tier[data-ep="${ep}"][data-kind="${kind}"]`)?.value ?? "";
+      if (!isCurrent()) return;
       try {
-        await post(`/api/groups/${state.record.id}/member-config`, {
+        await post(`/api/groups/${id}/member-config`, {
           episodeId: ep,
-          model: val("model") || undefined,
-          reasoning: val("reasoning") || undefined,
-          mode: val("mode") || undefined,
+          [sel.dataset.kind]: sel.value,
         });
+        if (!isCurrent()) return;
         showBanner("档位已更新——下一回合提交前应用。", "ok");
-      } catch (err) { showBanner(`档位设置失败：${err.message}`); }
+      } catch (err) { if (!isCurrent()) return; showBanner(`档位设置失败：${err.message}`); renderRoster(); }
     });
   }
   for (const b of el.querySelectorAll("[data-kick]")) {
     b.addEventListener("click", async () => {
       if (!(await uiConfirm(`把「${b.dataset.label}」移出群聊？在途回合会被取消并等待核对。`))) return;
+      if (!isCurrent()) return;
       try {
-        const r = await post(`/api/groups/${state.record.id}/kick`, { episodeId: b.dataset.kick });
+        const r = await post(`/api/groups/${id}/kick`, { episodeId: b.dataset.kick });
+        if (!isCurrent()) return;
         showBanner(r.needsReview ? "已移出，但在途回合取消未获确认——标记待核对。" : "已移出群聊。", r.needsReview ? "warn" : "ok");
-        await openGroup(state.record.id, { silent: true });
-      } catch (err) { showBanner(`踢出失败：${err.message}`); }
+        await openGroup(id, { silent: true });
+      } catch (err) { if (!isCurrent()) return; showBanner(`踢出失败：${err.message}`); }
     });
   }
   for (const b of el.querySelectorAll("[data-auth-launch]")) {
     b.addEventListener("click", async () => {
+      if (!isCurrent()) return;
       try {
-        const r = await post(`/api/groups/${state.record.id}/auth/${b.dataset.authLaunch}/launch`);
+        await post(`/api/groups/${id}/auth/${encodeURIComponent(b.dataset.authLaunch)}/launch`);
+        if (!isCurrent()) return;
         showBanner("已打开登录终端窗口——完成登录后关闭窗口，再点「已登录，重试」。", "ok");
-        if (r.note) console.info(r.note);
-      } catch (err) { showBanner(`打开登录向导失败：${err.message}`); }
+      } catch (err) { if (!isCurrent()) return; showBanner(`打开登录向导失败：${err.message}`); }
     });
   }
   for (const b of el.querySelectorAll("[data-auth-clear]")) {
     b.addEventListener("click", async () => {
+      if (!isCurrent()) return;
       try {
-        await post(`/api/groups/${state.record.id}/auth/${b.dataset.authClear}/clear`);
+        await post(`/api/groups/${id}/auth/${encodeURIComponent(b.dataset.authClear)}/clear`);
+        if (!isCurrent()) return;
         showBanner("已清除认证标记——下回合自动重试。", "ok");
-        await openGroup(state.record.id, { silent: true });
-      } catch (err) { showBanner(`清除失败：${err.message}`); }
+        await openGroup(id, { silent: true });
+      } catch (err) { if (!isCurrent()) return; showBanner(`清除失败：${err.message}`); }
     });
   }
   for (const b of el.querySelectorAll("[data-readd]")) {
@@ -486,31 +567,54 @@ function renderRoster() {
       if (!(await uiConfirm(fresh
         ? `让「${b.dataset.label}」以新会话归队？（旧会话不可信，会丢失记忆但能看到全量板面）`
         : `让「${b.dataset.label}」归队？将保留会话记忆，只收归队后的新消息。`))) return;
+      if (!isCurrent()) return;
       try {
-        const r = await post(`/api/groups/${state.record.id}/readd`, { episodeId: b.dataset.readd });
+        const r = await post(`/api/groups/${id}/readd`, { episodeId: b.dataset.readd });
+        if (!isCurrent()) return;
         showBanner(r.sessionReused ? `「${b.dataset.label}」已归队——会话记忆保留。` : `「${b.dataset.label}」已归队（新会话）。`, "ok");
-        await openGroup(state.record.id, { silent: true });
-      } catch (err) { showBanner(`归队失败：${err.message}`); }
+        await openGroup(id, { silent: true });
+      } catch (err) { if (!isCurrent()) return; showBanner(`归队失败：${err.message}`); }
     });
   }
 }
 
 /* ---------------- 发消息 ---------------- */
 
+function updateComposer() {
+  const ta = $("#composer");
+  const sending = state.sending.has(state.currentId);
+  const closed = Boolean(state.record?.closedAt);
+  ta.disabled = closed || !state.currentId;
+  const btn = $("#btn-send");
+  btn.disabled = ta.disabled || state.switching || sending || !ta.value.trim();
+  btn.textContent = sending ? "发送中…" : "发送";
+  ta.style.height = "auto";
+  ta.style.height = Math.min(154, ta.scrollHeight + 2) + "px";
+  $("#mention-chips").hidden = closed;
+  $("#add-member").hidden = closed;
+  $("#compose-help").textContent = closed ? "群聊已关闭，可查看记录。" :
+    state.record?.members.some((m) => !m.leftAt) ? "Enter 发送，Shift + Enter 换行" : "暂无在群成员，消息只会保存到记录。";
+}
+
 async function sendComposer() {
   const ta = $("#composer");
-  const text = ta.value.trim();
-  if (!text) { showBanner("消息不能为空"); return; }
+  const id = state.currentId;
+  const draft = ta.value;
+  const text = draft.trim();
+  if (!id || !text || state.record?.closedAt || state.switching || state.sending.has(id)) return;
+  state.sending.add(id);
+  updateComposer();
   try {
-    ta.disabled = true;
-    await post(`/api/groups/${state.currentId}/messages`, { text });
-    ta.value = "";
-    await openGroup(state.currentId, { silent: true });
+    await post(`/api/groups/${id}/messages`, { text });
+    if (state.drafts.get(id) === draft) state.drafts.delete(id);
+    if (id !== state.currentId) return;
+    if (ta.value === draft) ta.value = "";
+    await openGroup(id, { silent: true });
   } catch (err) {
-    showBanner(`发送失败：${err.message}`);
+    if (id === state.currentId) showBanner(`未确认发送，请先核对消息记录。${err.message}`);
   } finally {
-    ta.disabled = false;
-    ta.focus();
+    state.sending.delete(id);
+    if (id === state.currentId) { updateComposer(); if (!ta.value) ta.focus(); }
   }
 }
 
@@ -543,6 +647,8 @@ async function readAgentKinds(forceRefresh) {
       const upg = !!(a.installed && a.updateAvailable);
       return {
         kind: a.kind,
+        rollbackVersion: a.rollbackVersion,
+        verified: a.verified,
         label: upg ? `${a.kind}（${ver} → 可升级 ${latest}）` : `${a.kind}（${ver}）`,
         pkg: a.pkg ?? "",
         version: ver,
@@ -567,7 +673,7 @@ async function readAgentKinds(forceRefresh) {
 function agentOptionsHtml(selected) {
   const installed = state.agents.filter((a) => a.installed);
   const missing = state.agents.filter((a) => !a.installed);
-  const opt = (a) => `<option value="${esc(a.kind)}" ${a.kind === selected ? "selected" : ""}>${esc(a.label)}</option>`;
+  const opt = (a) => `<option value="${esc(a.kind)}" ${a.kind === selected ? "selected" : ""}>${esc(a.label)}${a.verified === false ? " · 通用适配，未验证" : ""}</option>`;
   return (
     installed.map(opt).join("") +
     (missing.length
@@ -593,10 +699,13 @@ function renderAgentHint() {
   const hint = $("#am-agent-hint");
   if (!hint) return;
   const cur = state.agents.find((a) => a.kind === $("#am-app")?.value);
+  $("#am-env-row").hidden = cur?.kind !== "mock";
+  $("#am-add").disabled = !cur?.installed || state.adding.has(state.currentId);
   if (!cur) { hint.hidden = true; return; }
   if (cur.installed && !cur.updateAvailable) {
     // 已安装且无更新：仅在需要登录时给出登录向导入口（不探测登录态——失败信号驱动）
-    hint.hidden = !cur.login;
+    hint.hidden = !(cur.login || cur.rollbackVersion || cur.verified === false);
+    hint.innerHTML = "";
     hint.classList.toggle("info", !!cur.login);
     if (cur.login) {
       hint.innerHTML =
@@ -608,6 +717,8 @@ function renderAgentHint() {
         catch (e) { showBanner(`打开登录窗口失败：${e.message}`); }
       });
     }
+    if (cur.verified === false) hint.insertAdjacentHTML("beforeend", "<p>通用适配，接入能力尚未验证。</p>");
+    hint.insertAdjacentHTML("beforeend", Workbench.rollbackButton(cur));
     return;
   }
   const isUpgrade = !!(cur.installed && cur.updateAvailable);
@@ -624,19 +735,27 @@ function renderAgentHint() {
 async function addMember() {
   const appId = $("#am-app").value;
   const label = $("#am-label").value.trim();
-  const envRaw = $("#am-env").value.trim();
+  const id = state.currentId;
+  const role = $("#am-role").value.trim();
+  const envRaw = appId === "mock" ? $("#am-env").value.trim() : "";
+  if ($("#am-add").disabled || !id || state.switching || state.adding.has(id)) return;
   let env;
   if (envRaw) {
     try { env = JSON.parse(envRaw); } catch { showBanner("env 不是合法 JSON"); return; }
   }
   try {
-    const r = await post(`/api/groups/${state.currentId}/members`, { appId, label: label || undefined, env });
-    showBanner(`已拉入：${r.member.label}（${r.member.episodeId}）`, "ok");
+    state.adding.add(id);
+    $("#am-add").disabled = true;
+    const r = await post(`/api/groups/${id}/members`, { appId, label: label || undefined, role, env }, { timeoutMs: 90_000 });
+    if (id !== state.currentId) return;
+    $("#am-role").value = "";
+    showBanner(`已添加 ${r.member.label}，请查看成员状态。`, "ok");
     $("#am-label").value = "";
     $("#am-env").value = "";
     $("#add-member")?.removeAttribute("open"); // 拉人成功 → 收起表单（结果横幅 + 成员栏可见）
     await openGroup(state.currentId, { silent: true });
-  } catch (err) { showBanner(`拉人失败：${err.message}`); }
+  } catch (err) { if (id === state.currentId) showBanner(`添加失败：${err.message}`); }
+  finally { state.adding.delete(id); renderAgentHint(); }
 }
 
 /* ---------------- 新建群 ---------------- */
@@ -662,6 +781,7 @@ function installStatusHtml(st, isUpgrade = false) {
 
 function installCardHtml(a, st) {
   const isUpgrade = !!(a.installed && a.updateAvailable);
+  if (a.installed && !isUpgrade) return `<div>${esc(a.kind)} ${Workbench.rollbackButton(a)}</div>`;
   const targetVer = a.latestVersion ?? a.version;
   const loginBtn =
     a.login && (isUpgrade || st?.code === 0)
@@ -673,7 +793,7 @@ function installCardHtml(a, st) {
     : `${esc(a.kind)} 未安装`;
   const detail =
     a.distKind === "binary" || !a.pkg
-      ? `将下载官方预编译程序 <code>${esc(a.kind)}@${esc(targetVer)}</code>（SHA256 校验，无需 Node.js/npm）${isUpgrade ? "；升级后新群或重连成员生效" : ""}`
+      ? `将下载官方预编译程序 <code>${esc(a.kind)}@${esc(targetVer)}</code>（仅在注册表提供摘要时校验 SHA256，无需 npm）${isUpgrade ? "；升级后新群或重连成员生效" : ""}`
       : `将精确${isUpgrade ? "升级" : "安装"} <code>${esc(a.pkg)}@${esc(targetVer)}</code>（需本机 Node.js/npm）${isUpgrade ? "；升级后新群或重连成员生效" : ""}`;
   const btnText = st?.running
     ? isUpgrade ? "升级中…" : "安装中…"
@@ -681,7 +801,7 @@ function installCardHtml(a, st) {
   return (
     `<div class="ih-head">${icon}<span>${title}</span>${installStatusHtml(st, isUpgrade)}</div>` +
     `<div class="ih-detail">${detail}</div>` +
-    `<div class="ih-actions"><button type="button" class="ghost" data-install-kind="${esc(a.kind)}"${st?.running ? " disabled" : ""}>${btnText}</button>${loginBtn}</div>`
+    `<div class="ih-actions"><button type="button" class="ghost" data-install-kind="${esc(a.kind)}"${st?.running ? " disabled" : ""}>${btnText}</button>${loginBtn}${Workbench.rollbackButton(a)}</div>`
   );
 }
 
@@ -722,10 +842,12 @@ async function installAgent(agent) {
 
 function syncGfInstallHint() {
   const host = $("#gf-install-hint");
+  $("#gf-create").disabled = !!state.creating || state.newForm.members.some((m) =>
+    !state.agents.some((a) => a.kind === m.appId && a.installed));
   if (!host) return;
   const targets = [...new Set(state.newForm.members.map((m) => m.appId))].filter((k) => {
     const a = state.agents.find((x) => x.kind === k);
-    return a && (a.installed === false || a.updateAvailable);
+    return a && (a.installed === false || a.updateAvailable || a.rollbackVersion);
   });
   if (targets.length === 0) { host.hidden = true; host.innerHTML = ""; return; }
   host.hidden = false;
@@ -753,11 +875,12 @@ function renderNewFormMembers() {
       (m, i) => `
     <div class="participant-row">
       <span class="participant-index">成员 ${i + 1}</span>
-      <select data-idx="${i}" data-field="appId">
+      <select aria-label="成员 ${i+1} 的应用" data-idx="${i}" data-field="appId">
         ${agentOptionsHtml(m.appId)}
       </select>
-      <input data-idx="${i}" data-field="label" type="text" class="member-label" placeholder="显示名（可空）" value="${esc(m.label ?? "")}" />
-      <input data-idx="${i}" data-field="env" type="text" class="member-env" placeholder='env JSON（可空）' value="${esc(m.envRaw ?? "")}" />
+      <input data-idx="${i}" data-field="label" aria-label="成员 ${i+1} 的显示名" type="text" class="member-label" placeholder="显示名（可空）" value="${esc(m.label ?? "")}" />
+      <input data-idx="${i}" data-field="role" aria-label="成员 ${i+1} 的角色" maxlength="2000" type="text" class="role-input" placeholder="角色与职责（可选）" value="${esc(m.role)}" />
+      <input data-idx="${i}" data-field="envRaw" aria-label="成员 ${i+1} 的模拟参数" type="text" class="member-env" ${m.appId === "mock" ? "" : "hidden"} placeholder="模拟参数 JSON（可选）" value="${esc(m.envRaw ?? "")}" />
       <button type="button" class="ghost" data-remove="${i}">移除</button>
     </div>`,
     )
@@ -765,6 +888,7 @@ function renderNewFormMembers() {
   for (const sel of el.querySelectorAll("select[data-field]")) {
     sel.addEventListener("change", () => {
       state.newForm.members[Number(sel.dataset.idx)].appId = sel.value;
+      sel.parentElement.querySelector(".member-env").hidden = sel.value !== "mock";
       syncGfInstallHint();
     });
   }
@@ -797,6 +921,11 @@ function refreshNewFormAgentSelects() {
 }
 
 function showNewForm() {
+  clearTimeout(state.timer);
+  state.request++;
+  state.switching = false;
+  $("#load-status").hidden = true;
+  $("#view").inert = false;
   $("#empty").hidden = true;
   $("#view").hidden = true;
   $("#new-form").hidden = false;
@@ -860,15 +989,21 @@ async function createGroup() {
   const members = [];
   for (const m of state.newForm.members) {
     let env;
-    if (m.envRaw && m.envRaw.trim()) {
+    if (m.appId === "mock" && m.envRaw?.trim()) {
       try { env = JSON.parse(m.envRaw); } catch { showBanner(`成员 ${m.label || m.appId} 的 env 不是合法 JSON`); return; }
     }
-    members.push({ appId: m.appId, label: m.label?.trim() || undefined, env });
+    members.push({ appId: m.appId, label: m.label?.trim() || undefined, role: m.role?.trim(), env });
   }
+  if (state.creating || $("#gf-create").disabled) return;
+  const request = state.request;
+  state.creating = true;
+  $("#gf-create").disabled = true;
+  $("#gf-create").textContent = "正在检查接入…";
   try {
     // 创建含接入检查（成员连接立即建立），真适配器冷启动可超 10s——放宽到 90s
     const r = await post("/api/groups", { name, cwd, members }, { timeoutMs: 90_000 });
-    showBanner(`群「${name}」已创建并完成接入检查。`, "ok");
+    if (state.request !== request || $("#new-form").hidden) { await refreshList(); return; }
+    showBanner(`群「${name}」已创建，请查看各成员接入状态。`, "ok");
     state.newForm = { cwd: "", members: [] };
     $("#gf-name").value = "";
     $("#gf-cwd").value = "";
@@ -876,6 +1011,11 @@ async function createGroup() {
     await openGroup(r.record.id);
     $("#composer")?.focus();
   } catch (err) { showBanner(`创建失败：${err.message}`); }
+  finally {
+    state.creating = false;
+    $("#gf-create").textContent = "创建并检查接入";
+    syncGfInstallHint();
+  }
 }
 
 /* ---------------- 启动 ---------------- */
@@ -885,7 +1025,9 @@ async function main() {
   $("#gf-cancel").addEventListener("click", () => {
     $("#new-form").hidden = true;
     $("#empty").hidden = state.currentId ? true : false;
-    $("#view").hidden = state.currentId ? false : true;
+    $("#view").hidden = !state.currentId;
+    if (!state.currentId && asideFolded === "1") { asideFolded = "0"; applyAsideFold(); }
+    schedulePoll();
   });
   $("#gf-pick").addEventListener("click", pickDirectory);
   $("#pk-cancel").addEventListener("click", () => { $("#pk-overlay").hidden = true; });
@@ -929,9 +1071,20 @@ async function main() {
   bindRefreshAgents("#gf-refresh-agents");
   bindRefreshAgents("#am-refresh-agents");
   $("#gf-create").addEventListener("click", createGroup);
+  $("#stop-turn").addEventListener("click", stopTurn);
+  $("#board").addEventListener("scroll", () => { $("#latest").hidden = atBottom($("#board")); });
+  $("#board").addEventListener("click", (e) => {
+    const ref = e.target.closest("[data-ref]");
+    if (ref) document.getElementById("msg-" + ref.dataset.ref)?.focus();
+  });
+  $("#latest").addEventListener("click", () => { $("#board").scrollTop = $("#board").scrollHeight; });
+  $("#composer").addEventListener("input", (e) => {
+    if (state.currentId) state.drafts.set(state.currentId, e.target.value);
+    updateComposer();
+  });
   $("#btn-send").addEventListener("click", sendComposer);
   $("#composer").addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendComposer(); }
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229 && !e.repeat) { e.preventDefault(); sendComposer(); }
   });
   $("#am-add").addEventListener("click", addMember);
   // 解散群组：静态元素只在启动时绑一次（头部旧位置已移除，动作归入成员侧栏底部）
@@ -941,7 +1094,13 @@ async function main() {
     if (!(await uiConfirm(`解散群组「${r.name}」？本地记录与板面一并删除。`))) return;
     try {
       await api(`/api/groups/${r.id}`, { method: "DELETE" });
+      state.drafts.delete(r.id);
+      if (state.currentId !== r.id || state.switching) { await refreshList(); return; }
+      clearTimeout(state.timer);
+      state.request++;
       state.currentId = null;
+      state.record = null;
+      state.board = [];
       try { sessionStorage.removeItem("wbLastGroup"); } catch {}
       $("#view").hidden = true;
       $("#empty").hidden = false;
@@ -951,8 +1110,9 @@ async function main() {
   initLayoutToggles();
   // 列表先行：首屏不被 /api/agents 挡住（该接口首调含 registry CDN 拉取，CN 网络动辄数秒）；
   // agents 目录只喂新建群/拉人下拉与安装提示，并行加载即可（内部自带 mock 兜底）
+  renderAgentSelect();
   const listP = refreshList();
-  loadAgentKinds().catch(() => {});
+  loadAgentKinds().catch(() => showBanner("应用目录暂不可用，可使用模拟成员或点击检查更新重试。"));
   await listP;
   // 支持 /groups?id=... 直达；否则恢复上次查看的群（已删则不恢复）
   const wanted = new URLSearchParams(location.search).get("id");

@@ -4,6 +4,12 @@
 const $ = (sel) => document.querySelector(sel);
 const state = {
   connFail: false,
+  request: 0,
+  viewerRequest: 0,
+  starting: new Set(),
+  listRequest: 0,
+  switching: false,
+  visible: true,
   retryMs: null,
   list: [],
   currentId: null,
@@ -51,9 +57,7 @@ const STAGE_LABELS = [
 /* 产物标签页流程顺序：提案→互评→修订→复核→综合 */
 const PHASE_ORDER = { proposal: 0, review: 1, revision: 2, recheck: 3, synthesis: 4, final: 5 };
 
-function esc(s) {
-  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-}
+const esc = Workbench.escape;
 
 async function api(path, opts = {}) {
   // 客户端超时：默认 10s；native-pick 等长交互可传 timeoutMs 放宽
@@ -62,7 +66,8 @@ async function api(path, opts = {}) {
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const r = await fetch(path, { ...rest, signal: ctrl.signal });
-    const body = await r.json().catch(() => ({}));
+    const body = await r.json();
+    if (r.status === 401) throw new Error("登录已失效，请从 DSH 重新打开协作台。");
     if (!r.ok) {
       const err = new Error(body.error || `HTTP ${r.status}`);
       err.body = body;
@@ -91,8 +96,10 @@ function post(path, data, opts = {}) {
 /* ---------------- 列表 ---------------- */
 
 async function refreshList() {
+  const request = ++state.listRequest;
   const d = await api("/api/discussions");
   // 指纹含 currentId：切换选中卡片必须重画高亮（否则 sel 永远停在首次渲染的那张）
+  if (request !== state.listRequest) return;
   const fp = JSON.stringify([d, state.currentId]);
   if (fp === state.lastListFp) return; // 列表与选中态均无变化：不动 DOM（防闪烁）
   state.lastListFp = fp;
@@ -101,11 +108,11 @@ async function refreshList() {
   el.innerHTML = state.list
     .map(
       (x) => `
-    <div class="disc-item ${x.id === state.currentId ? "sel" : ""}" data-id="${esc(x.id)}">
+    <button type="button" class="disc-item ${x.id === state.currentId ? "sel" : ""}" data-id="${esc(x.id)}">
       <div><strong>${esc(x.requirementPreview)}</strong></div>
       <div class="muted small">${esc(x.id.slice(0, 18))}… · 额度 ${x.budgetUsed}</div>
       <div>${stageBadge(x.stage)} ${x.grade ? `<span class="badge ok">${esc(x.grade)}</span>` : ""}</div>
-    </div>`,
+    </button>`,
     )
     .join("");
   for (const node of el.querySelectorAll(".disc-item")) {
@@ -123,23 +130,39 @@ function stageBadge(stage) {
         : stage === "failed" || stage === "stopped" || stage === "closed"
           ? "bad"
           : "";
-  const label =
-    stage === "interrupted" ? "已中断（可恢复）" : stage === "closed" ? "已关闭" : stage;
+  const label = ({
+    checking: "检查接入", awaiting_confirmation: "待确认启动", proposing: "生成提案",
+    reviewing: "交叉评审", responding: "修订中", rechecking: "复核中", synthesizing: "综合中",
+    awaiting_decisions: "待你决策", paused: "已暂停", interrupted: "已中断，可恢复",
+    completed: "已完成", stopped: "已停止", closed: "已关闭", failed: "失败", reviewed: "已评审",
+  })[stage] ?? stage;
   return `<span class="badge ${cls}">${esc(label)}</span>`;
 }
 
 /* ---------------- 详情 ---------------- */
 
 async function openDisc(id, { silent = false } = {}) {
+  if (!id || (silent && (id !== state.currentId || state.switching || $("#view").hidden))) return;
+  const request = ++state.request;
+  clearTimeout(state.timer);
+  if (!silent) {
+    state.switching = true;
+    $("#load-status").textContent = "正在打开讨论…";
+    $("#load-status").hidden = false;
+    $("#view").inert = true;
+    $("#confirm-panel").inert = true;
+  }
   try {
-    const d = await api(`/api/discussions/${id}`);
+    const d = await api(`/api/discussions/${encodeURIComponent(id)}`);
+    if (request !== state.request) return;
     markConnOk();
     // 无变化轮询：指纹相同就完全不碰 DOM（防内容区闪烁）
-    const fp = JSON.stringify([d.record, d.artifactNames, d.active]);
+    const fp = JSON.stringify([d.record, d.artifactNames, d.active, d.activeStages]);
     if (silent && fp === state.lastDiscFp) {
       schedulePoll();
       return;
     }
+    if (id !== state.currentId) state.tab = null;
     state.lastDiscFp = fp;
     state.currentId = id;
     try { sessionStorage.setItem("wbLastDisc", id); } catch {}
@@ -151,10 +174,11 @@ async function openDisc(id, { silent = false } = {}) {
     state.viewerCache = null;
     state.renderedViewerKey = null;
     if (!state.tab || !state.artifactNames.includes(state.tab)) {
-      state.tab = state.artifactNames[0] ?? null;
+      state.tab = state.artifactNames.includes("final-brief.md") ? "final-brief.md" : state.artifactNames[0] ?? null;
       state.viewMode = "raw";
     }
     if (!silent) {
+      if (matchMedia("(max-width: 680px)").matches && !document.body.classList.contains("aside-folded")) $("#btn-aside").click();
       $("#empty").hidden = true;
       $("#view").hidden = false;
       $("#confirm-panel").hidden = true;
@@ -172,22 +196,30 @@ async function openDisc(id, { silent = false } = {}) {
     refreshList().catch(() => {});
     schedulePoll();
   } catch (err) {
+    if (request !== state.request) return;
     // 静默轮询失败：自愈——不清游标、退避重试；只有主动打开失败才提示
     if (!silent) showBanner(`加载失败：${err.message}`);
     else markConnFail();
+  } finally {
+    if (request === state.request) {
+      state.switching = false;
+      $("#load-status").hidden = true;
+      $("#view").inert = $("#confirm-panel").inert = false;
+      schedulePoll();
+    }
   }
 }
 
 function schedulePoll() {
   clearTimeout(state.timer);
-  if (!state.currentId) return;
+  if (!state.currentId || state.switching || $("#view").hidden) return;
   const stage = state.record?.stage;
   const busy =
     state.active || (stage && state.activeStages.has(stage)) || stage === "checking";
   // 常驻 iframe 切走（document.hidden）降频 30s；连接故障期退避重试；正常期原节奏
   const delay = state.connFail
     ? (state.retryMs ?? 1000)
-    : document.hidden
+    : document.hidden || !state.visible
       ? 30000
       : busy
         ? 1500
@@ -196,8 +228,20 @@ function schedulePoll() {
 }
 
 // 回到前台立即拉一次并恢复原节奏（keep-alive 下面板切走期间轮询已降频）
+Workbench.init({
+  refresh: () => loadAgentOptions(true),
+  post, notify: showBanner,
+  visibility(visible) {
+    if (state.visible === visible) return;
+    state.visible = visible;
+    if (visible && state.currentId && !state.switching && !$("#view").hidden)
+      openDisc(state.currentId, { silent: true });
+    else schedulePoll();
+  },
+});
+
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && state.currentId) {
+  if (!document.hidden && state.visible && state.currentId && !$("#view").hidden) {
     clearTimeout(state.timer);
     openDisc(state.currentId, { silent: true });
   }
@@ -237,18 +281,21 @@ function render() {
     ? ` <span class="badge ok">产物等级：${esc(r.grade)}</span>`
     : "";
   const voided = r.budget.voidedEntries?.length ?? 0;
-  const usedExtra = (r.budget.entries ?? []).filter((e) => e.kind === "extra").length;
+  const { normal, fix, extra: usedExtra } = Workbench.budget(r);
+  const pending = r.decisions?.filter((d) => d.status === "待决定").length ?? 0;
   const extraTotal = r.budget.extraTotal ?? 0;
   const headHtml = `
-    <div>${reqBlock(r)}
-      ${stageBadge(r.stage)}${gradeHtml}</div>
-    <div class="muted small">${esc(r.id)} · 需求 ${esc(r.requirementVersion)} · cwd ${esc(r.cwd)}</div>
-    <div class="muted small">
-      ${r.participants.map((p) => participantLabel(p, r.synthesizerId)).join(" ｜ ")}
-      ｜ 预算 ${r.budget.entries.length}/${r.budget.normalTotal}（保留综合 1）· 修复 ${r.budget.fixTotal}${extraTotal > 0 ? ` · 追加 ${usedExtra}/${extraTotal}` : ""}${voided ? ` · 作废 ${voided}` : ""} · 轮 ${r.roundsCompleted ?? 0}/${r.maxRounds ?? 1}${r.synthesisForced ? " · 用户跳过部分阶段直接综合" : ""}
-    </div>
-    ${r.pauseReason ? `<div class="banner">${r.pauseKind === "restart" ? "服务重启待核对：" : r.stage === "interrupted" ? "已中断（在途任务已取消，可恢复）：" : r.pauseKind === "budget" ? "额度耗尽（可追加后继续）：" : r.pauseKind === "round" ? "轮次边界（可开启下一轮或直接综合）：" : "暂停/结束原因："}${esc(r.pauseReason)}</div>` : ""}`;
-  const headKey = JSON.stringify([r.stage, r.grade, r.pauseReason, r.pauseKind, r.budget.entries.length, voided, extraTotal, state.active]);
+    <div class="disc-title">${reqBlock(r)} ${stageBadge(r.stage)}${gradeHtml}</div>
+    <div class="small muted participants">${r.participants.map((p) => participantLabel(p, r.synthesizerId)).join("　")} · 已完成 ${r.roundsCompleted ?? 0}/${r.maxRounds ?? 1} 轮</div>
+    <details class="budget" ${$(".budget")?.open ? "open" : ""}>
+      <summary>提交额度　正常 ${normal}/${r.budget.normalTotal}　修复 ${fix}/${r.budget.fixTotal}　追加 ${usedExtra}/${extraTotal}${voided ? "　作废 " + voided : ""}</summary>
+      <div class="small muted">每次任务提交记 1 次，综合预留 1 次。直接对话另计，可能产生费用。Token 和实际费用未知。</div>
+      <div class="small muted">${esc(r.id)} · ${esc(r.requirementVersion)} · ${esc(r.cwd)}</div>
+      <ol>${r.budget.entries.map((e) => `<li>${esc(e.committedAt)} · ${esc(e.participantId)} · ${esc(e.phase)} · ${esc(e.kind)}</li>`).join("")}</ol>
+    </details>
+    ${r.synthesisForced ? '<div class="muted small">用户选择直接综合，部分阶段可能已跳过。</div>' : ""}
+    ${r.pauseReason ? `<div class="banner">${esc(r.pauseReason)}</div>` : ""}`;
+  const headKey = headHtml;
   if (state.renderedHeadKey !== headKey) {
     $("#head").innerHTML = headHtml;
     state.renderedHeadKey = headKey;
@@ -259,7 +306,7 @@ function render() {
   const curIdx = STAGE_LABELS.findIndex(([s]) => s === r.stage);
   const stageHtml = STAGE_LABELS.map(([s, label], i) => {
     const c = counts[s];
-    const done = curIdx > i || (s === "awaiting_decisions" && r.stage === "completed");
+    const done = (curIdx > i || r.stage === "completed") && !!c && !c.startsWith("0/");
     const cur = s === r.stage;
     return `<span class="stage ${done ? "done" : ""} ${cur ? "cur" : ""}">${label}${c ? ` ${c}` : ""}</span>`;
   }).join("");
@@ -272,6 +319,10 @@ function render() {
   const busy = state.active || state.activeStages.has(r.stage);
   const terminalStages = ["completed", "stopped", "closed", "failed", "reviewed"];
   const btns = [];
+  if (r.decisions?.length || r.openIssues?.length) {
+    btns.push(`<button class="${pending ? "primary" : "ghost"}" id="jump-decisions">${pending ? "处理 " + pending + " 项决策" : "查看决策与待办"}</button>`);
+  }
+  if (state.artifactNames.length) btns.push('<button id="export-md">导出记录</button>');
   if (r.stage === "awaiting_confirmation") {
     btns.push(`<button class="primary" id="btn-confirm">确认启动（消耗额度）</button>`);
   }
@@ -335,7 +386,7 @@ function render() {
   }
   btns.push(`<button id="btn-openfolder">打开本地文件夹</button>`);
   btns.push(`<button class="danger" id="btn-delete">删除讨论</button>`);
-  const actionsKey = btns.join("|");
+  const actionsKey = JSON.stringify([btns, r.id, r.stage, r.budget.entries.length, r.budget.extraTotal, r.roundsCompleted]);
   if (state.renderedActionsKey !== actionsKey) {
     $("#actions").innerHTML = btns.join("");
     state.renderedActionsKey = actionsKey;
@@ -381,7 +432,7 @@ function participantLabel(p, synthesizerId) {
   const kindName =
     p.kind === "codex-acp" ? "codex-acp（适配器）" : p.kind === "dsh" ? "dsh（官方原生）" : p.kind;
   const role = synthesizerId && p.participantId === synthesizerId ? "（综合者）" : "";
-  return `${esc(p.participantId)}=${esc(kindName)}${role}`;
+  return `${esc(p.participantId.replace("participant-", ""))} · ${esc(kindName)}${role}${p.role ? "（" + esc(p.role) + "）" : ""}`;
 }
 
 /** 需求原文：超长时折叠，点击展开（原生 details，轮询不重置展开状态） */
@@ -419,7 +470,7 @@ function stageCounts(r) {
     responding: `${Math.min(revisionCount, n)}/${n}`,
     rechecking: n < 2 ? "—" : `${rechecks.length}/${n}`,
     synthesizing: r.synthesis ? "1" : "",
-    awaiting_decisions: `${r.decisions.filter((d) => d.status === "接受").length}/${r.decisions.length}`,
+    awaiting_decisions: `${r.decisions.filter((d) => d.status !== "待决定").length}/${r.decisions.length}`,
   };
 }
 
@@ -458,7 +509,7 @@ function artifactTimeIndex(r) {
 function friendlyName(name) {
   return name
     .replace(/\.md$/, "")
-    .replace(/^final-brief/, "⭐ 执行输入")
+    .replace(/^final-brief/, "执行方案")
     .replace(/^user-message-participant-([A-E])/, "用户消息 $1")
     .replace(/^final-review-participant-([A-E])/, "终审 $1")
     .replace(/^synthesis/, "综合")
@@ -470,6 +521,7 @@ function friendlyName(name) {
 
 async function renderViewer() {
   const el = $("#viewer");
+  const request = ++state.viewerRequest;
   if (!state.tab) {
     el.innerHTML = `<p class="muted">（尚无产物）</p>`;
     state.renderedViewerKey = "";
@@ -484,27 +536,28 @@ async function renderViewer() {
     el.innerHTML = `<p class="muted">加载中……</p>`;
     try {
       const d = await api(`/api/discussions/${state.currentId}/artifact?name=${encodeURIComponent(state.tab)}`);
+      if (request !== state.viewerRequest) return;
       state.viewerCache = { name: state.tab, updatedAt: state.record.updatedAt, raw: d.raw, parsed: d.parsed };
     } catch (err) {
-      el.innerHTML = `<p class="muted">产物加载失败：${esc(err.message)}</p>`;
-      state.renderedViewerKey = key;
+      if (request !== state.viewerRequest) return;
+      el.innerHTML = `<p class="muted">加载失败，${esc(err.message)} <button id="retry-view">重试</button></p>`;
+      bind("#retry-view", renderViewer);
+      state.renderedViewerKey = null;
       return;
     }
   }
   const cached = state.viewerCache;
-  const toggle = cached.parsed
-    ? `<div style="margin:6px 0"><button id="btn-viewmode" class="ghost">当前：${state.viewMode === "raw" ? "原文" : "解析视图"}（点击切换）</button></div>`
-    : "";
-  const content =
-    cached.parsed && state.viewMode === "parsed"
-      ? parsedTable(cached.parsed)
-      : `<pre>${esc(cached.raw)}</pre>`;
-  el.innerHTML = `${toggle}${content}`;
+  const controls = [["raw", "阅读"], ["source", "原文"]];
+  if (cached.parsed) controls.splice(1, 0, ["parsed", "解析"]);
+  const content = cached.parsed && state.viewMode === "parsed" ? parsedTable(cached.parsed)
+    : state.viewMode === "source" ? `<pre>${esc(cached.raw)}</pre>`
+      : `<div class="markdown">${Workbench.markdown(cached.raw)}</div>`;
+  el.innerHTML = `<div class="viewer-toolbar"><span class="muted small">模型建议与决策记录 · 实施结果需另行验证</span>
+    ${controls.map(([mode, label]) => `<button class="ghost" data-view="${mode}" aria-pressed="${state.viewMode === mode}">${label}</button>`).join("")}</div>${content}`;
   state.renderedViewerKey = key;
-  bind("#btn-viewmode", () => {
-    state.viewMode = state.viewMode === "raw" ? "parsed" : "raw";
-    renderViewer();
-  });
+  for (const button of el.querySelectorAll("[data-view]")) {
+    button.addEventListener("click", () => { state.viewMode = button.dataset.view; renderViewer(); });
+  }
 }
 
 function parsedTable(parsed) {
@@ -555,8 +608,7 @@ function renderDecisions() {
   const briefReady = r.synthesis && state.artifactNames.includes("final-brief.md");
   const briefCard = briefReady
     ? `<div class="brief-card">
-         <strong>⭐ 执行输入已生成</strong> —— 给执行方的最终方案（已并入你的决策，过程材料已剥离）。
-         内容见上方「⭐ 执行输入」标签；<button id="brief-copy">复制文件路径</button>
+         <strong>执行方案已整理</strong>　请核对未决事项，确认后再交付。<button id="brief-copy">复制文件路径</button>
        </div>`
     : "";
   if (!r.decisions || r.decisions.length === 0) {
@@ -717,6 +769,24 @@ function bind(sel, fn) {
 
 /** 动作栏按钮绑定：只在 innerHTML 替换后调用一次（轮询对同一元素重复 bind 会累积监听器） */
 function bindActionButtons(r) {
+  bind("#jump-decisions", () => { $("#decisions").focus(); $("#decisions").scrollIntoView(); });
+  bind("#export-md", async () => {
+    const btn = $("#export-md");
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    try {
+      const result = await fetch(`/api/discussions/${encodeURIComponent(r.id)}/export`, { signal: AbortSignal.timeout(30000) });
+      if (!result.ok || !result.headers.get("content-type")?.includes("markdown")) throw new Error("请检查讨论记录和连接。");
+      const url = URL.createObjectURL(await result.blob());
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = r.id + "-export.md";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      if (state.currentId === r.id) showBanner("已生成 Markdown 并请求下载。分享前请复查敏感信息。", "ok");
+    } catch (error) { showBanner("导出失败，" + error.message); }
+    finally { btn.disabled = false; }
+  });
   bind("#btn-confirm", () => startRun({}));
   bind("#btn-resume", () => {
     // BUD-08：额度耗尽暂停 → 人主动继续时先弹超额授权，不放行无人值守式自动重试
@@ -728,11 +798,7 @@ function bindActionButtons(r) {
   });
   bind("#btn-next-round", () => {
     // D-29：默认预算只覆盖计划轮数——动态加轮若额度不够，直接弹追加面板（提交时携带开启下一轮）
-    const entries = r.budget.entries ?? [];
-    const usedNormal = entries.filter((e) => e.kind === "normal").length;
-    const extraRemaining = (r.budget.extraTotal ?? 0) - entries.filter((e) => e.kind === "extra").length;
-    const cost = r.participants.length === 1 ? 1 : r.participants.length * 4;
-    const canCover = r.budget.normalTotal - 1 - usedNormal >= cost || extraRemaining >= cost;
+    const canCover = Workbench.budget(r).shortfall === 0;
     if (!canCover) {
       showExtraBudgetPanel(r, { nextRound: true });
       return;
@@ -823,6 +889,8 @@ function bindActionButtons(r) {
       ))
     )
       return;
+    state.request++;
+    state.viewerRequest++;
     clearTimeout(state.timer); // 停掉在途轮询，避免与删除竞态
     const delBtn = $("#btn-delete");
     delBtn.disabled = true;
@@ -899,8 +967,9 @@ function renderMsgCard(r) {
   if (area.hidden) return;
   if (state.msgRenderedFor !== r.id) {
     area.innerHTML = `
-      <div class="msg-card">
-        <div class="muted small">给参与者发消息（全文留痕，不占额度）。所有消息持续进入目标之后的所有任务上下文，直到讨论结束（会话复用开启时直发内容同时自然入会话历史；持续携带另防“任务失败重置会话/综合独立新会话”）</div>
+      <details class="msg-card" ${r.stage === "awaiting_decisions" ? "" : "open"}>
+        <summary>补充要求或直接对话</summary>
+        <div class="muted small">要求会保留到讨论结束。立即对话将调用所选成员，不扣讨论额度，可能额外计费。</div>
         <div class="msg-row">
           <select id="msg-target">
             <option value="all">全部参与者（广播）</option>
@@ -917,14 +986,15 @@ function renderMsgCard(r) {
           <button id="msg-attach">带给后续任务</button>
           <button id="msg-direct">立即对话</button>
         </div>
-        <div id="msg-status" class="small muted" hidden></div>
-      </div>`;
+        <div id="msg-status" role="status" class="small muted" hidden></div>
+      </details>`;
     const pidLabel = Object.fromEntries(
       r.participants.map((p, i) => [p.participantId, `参与者 ${String.fromCharCode(65 + i)}（${p.kind}）`]),
     );
     const send = async (mode) => {
       const participantId = $("#msg-target").value;
-      const text = $("#msg-text").value;
+      const input = $("#msg-text");
+      const text = input.value;
       const sticky = true; // D-28：所有用户消息一律持续携带（产品决策，勾选框已移除）
       if (!text.trim()) {
         setStatus("消息内容不能为空", "warn");
@@ -954,6 +1024,7 @@ function renderMsgCard(r) {
             { participantId, text, mode: "direct", sticky },
             { timeoutMs: 620_000 },
           );
+          if (!input.isConnected || state.currentId !== r.id) return;
           if (resp.broadcast) {
             const results = resp.results ?? [];
             const parts = results
@@ -962,7 +1033,7 @@ function renderMsgCard(r) {
               )
               .join("、");
             const oks = results.filter((x) => x.ok).length;
-            if (oks === results.length) $("#msg-text").value = "";
+            if (oks === results.length && input.value === text) input.value = "";
             setStatus(
               `已广播 ${oks}/${results.length} 位并归档回复：${parts}${
                 oks < results.length ? "。失败的可把左侧目标切到该参与者后单独重发" : ""
@@ -970,7 +1041,7 @@ function renderMsgCard(r) {
               oks === results.length ? "ok" : "warn",
             );
           } else {
-            $("#msg-text").value = "";
+            if (input.value === text) input.value = "";
             setStatus(
               `已送达并归档回复（${(resp.reply ?? "").length} 字），见产物区“用户消息”${
                 sticky ? "；内容将持续携带到其后续任务" : ""
@@ -985,7 +1056,8 @@ function renderMsgCard(r) {
             mode: "attach",
             sticky,
           });
-          $("#msg-text").value = "";
+          if (!input.isConnected || state.currentId !== r.id) return;
+          if (input.value === text) input.value = "";
           setStatus(
             participantId === "all"
               ? "已广播给全部参与者（持续携带到各自后续所有任务）"
@@ -995,6 +1067,7 @@ function renderMsgCard(r) {
         }
         openDisc(r.id, { silent: true });
       } catch (e) {
+        if (!input.isConnected || state.currentId !== r.id) return;
         setStatus(`发送失败：${e.message}（消息已保留，可重试）`, "warn");
       } finally {
         if (btn) {
@@ -1034,6 +1107,12 @@ function renderMsgCard(r) {
 /* ---------------- 新建与启动 ---------------- */
 
 function showNewForm({ keepParticipants = false } = {}) {
+  clearTimeout(state.timer);
+  state.request++;
+  state.viewerRequest++;
+  state.switching = false;
+  $("#view").inert = $("#confirm-panel").inert = false;
+  $("#load-status").hidden = true;
   const wasHidden = $("#new-form").hidden;
   $("#empty").hidden = true;
   $("#view").hidden = true;
@@ -1131,29 +1210,10 @@ function closePicker() {
 }
 
 /** 页面内确认框（替代原生 confirm：内嵌浏览器的原生对话框存在确定无响应的兼容问题） */
-function uiConfirm(message) {
-  return new Promise((resolve) => {
-    const overlay = document.createElement("div");
-    overlay.className = "uiconfirm-overlay";
-    overlay.innerHTML = `
-      <div class="uiconfirm-panel">
-        <div class="uiconfirm-msg">${esc(message)}</div>
-        <div class="uiconfirm-actions">
-          <button class="primary" data-r="ok">确定</button>
-          <button class="ghost" data-r="cancel">取消</button>
-        </div>
-      </div>`;
-    document.body.appendChild(overlay);
-    const done = (v) => {
-      overlay.remove();
-      resolve(v);
-    };
-    overlay.querySelector('[data-r="ok"]').addEventListener("click", () => done(true));
-    overlay.querySelector('[data-r="cancel"]').addEventListener("click", () => done(false));
-  });
-}
+const uiConfirm = Workbench.confirm;
 
 async function createDiscussion() {
+  const request = state.request;
   const requirement = $("#nf-req").value.trim();
   const cwd = state.newFormCwd || undefined;
   const allowSensitive = $("#nf-allow-box").checked;
@@ -1162,6 +1222,11 @@ async function createDiscussion() {
     .map((s) => s.value)
     .filter(Boolean);
   const warn = $("#nf-warn");
+  if (kinds.some((k) => state.agentList.find((a) => a.kind === k)?.installed === false)) {
+    warn.textContent = "请先安装所选应用，或更换为已安装的成员。";
+    warn.hidden = false;
+    return;
+  }
   if (!state.newFormCwd) {
     warn.textContent = "请先选择项目目录（cwd）：不再使用默认目录，必须由你选定";
     warn.hidden = false;
@@ -1196,6 +1261,7 @@ async function createDiscussion() {
       }),
       timeoutMs: 120_000,
     });
+    if (request !== state.request || $("#new-form").hidden) { await refreshList(); return; }
     $("#new-form").hidden = true;
     state.record = d.record;
     state.currentId = d.record.id;
@@ -1203,6 +1269,7 @@ async function createDiscussion() {
     renderConfirmPanel(d.record, d.sensitiveHits ?? [], d.configs ?? {});
     await refreshList();
   } catch (err) {
+    if (request !== state.request || $("#new-form").hidden) return;
     if (err.body?.sensitiveHits) {
       const warn = $("#nf-warn");
       warn.innerHTML =
@@ -1268,13 +1335,13 @@ function renderConfirmPanel(record, sensitiveHits, configs = {}) {
     .join("");
   panel.innerHTML = `
     <h2>确认启动（消耗额度）</h2>
-    <div>讨论 ${esc(record.id)} · 接入检查已完成（免费）</div>
+    <div>讨论 ${esc(record.id)} · 接入检查已完成，尚未提交讨论任务</div>
     <div class="muted small" style="margin:6px 0">
       参与者：${esc(kinds)}（${n} 位；第一位默认兼任综合者）。<br>
       预算：正常 ${total} 次（${composition}）+ 修复 ${fix}；单任务 10 分钟。<br>
       数据流向：需求文本与目录上下文发给以上应用；同行产物按阶段分发。<br>
       并发：全局上限=参与者数；同应用多实例会并行，可能触发账户限流，失败会暂停并消耗额度。<br>
-      保证边界：各应用能力不同（codex 可设 read-only；其他应用按实测能力如实展示）；隔离未验证。<br>
+      工作台默认拒绝额外授权请求。只读模式依赖适配器，无法保证文件隔离。<br>
       ${sensitiveHits.length ? `⚠️ 你已确认发送含敏感样例的需求。<br>` : ""}费用：金额未知，走已登录账户计费。
     </div>
     <h3>模型与思考强度</h3>
@@ -1346,8 +1413,7 @@ function showExtraBudgetPanel(r, { nextRound = false } = {}) {
   const entries = r.budget.entries ?? [];
   const usedExtra = entries.filter((e) => e.kind === "extra").length;
   const extraTotal = r.budget.extraTotal ?? 0;
-  const n = r.participants.length;
-  const cost = n === 1 ? 1 : n * 4; // D-29：与后端 roundCost 同口径（够一轮开销）
+  const { cost, shortfall } = Workbench.budget(r); // D-29：与后端 roundCost 同口径（够一轮开销）
   panel.hidden = false;
   panel.innerHTML = `
     <h3>${nextRound ? "开启下一轮需要追加额度" : "默认额度已耗尽"}</h3>
@@ -1360,7 +1426,7 @@ function showExtraBudgetPanel(r, { nextRound = false } = {}) {
       额度限制用于防止无人值守时空转重试；你主动点继续时可按需追加。
     </div>
     <label>追加次数（1–50）
-      <input type="number" id="eb-amount" value="${nextRound ? cost : 2}" min="1" max="50" style="width:90px" />
+      <input type="number" id="eb-amount" value="${nextRound ? Math.max(1, shortfall) : 2}" min="1" max="50" style="width:90px" />
     </label>
     <button class="primary" id="eb-go">${nextRound ? "追加并开启下一轮" : "追加并继续"}</button>
     <button class="ghost" id="eb-cancel">取消</button>`;
@@ -1389,14 +1455,10 @@ async function startRun({
   nextRound = false,
 } = {}) {
   const r = state.record;
+  if (!r || state.starting.has(r.id) || state.switching) return;
+  state.starting.add(r.id);
   state.resumeFlags = { recoveryConfirmed, voidGhosts };
-  showBanner(
-    nextRound
-      ? `已开启第 ${(r.roundsCompleted ?? 0) + 1} 轮互评——只调度该轮任务，进度见阶段条。`
-      : resume
-        ? "已恢复——只调度未完成的任务，进度见阶段条。"
-        : "已确认启动——两方提案开始生成（首次调用较慢），进度见阶段条。",
-  );
+  showBanner("正在检查接入和额度…");
   try {
     // 恢复/确认可能包含拉起 Agent 与配置发现，放宽超时
     const d = await api(`/api/discussions/${r.id}/${resume ? "resume" : "confirm"}`, {
@@ -1413,6 +1475,8 @@ async function startRun({
       }),
       timeoutMs: 120_000,
     });
+    if (state.currentId !== r.id || state.switching || !$("#new-form").hidden) return;
+    if (d.started) showBanner("已开始执行，请查看阶段进度。", "ok");
     if (d.alreadyRunning) showBanner("该讨论已在运行中。");
     if (d.started === false) {
       showBanner(
@@ -1425,6 +1489,7 @@ async function startRun({
     $("#confirm-panel").hidden = true;
     openDisc(r.id); // 非静默：取消隐藏主视图——确认启动/恢复后直接展示本场详情
   } catch (err) {
+    if (state.currentId !== r.id || state.switching || !$("#new-form").hidden) return;
     if (err.body?.needsRestartReview) {
       showRestartReviewPanel(err.body);
       return;
@@ -1438,7 +1503,7 @@ async function startRun({
       return;
     }
     showBanner(`启动失败：${err.message}`);
-  }
+  } finally { state.starting.delete(r.id); }
 }
 
 function showRestartReviewPanel(body) {
@@ -1547,7 +1612,7 @@ bind("#nf-refresh-agents", async () => {
 bind("#nf-create", createDiscussion);
 bind("#nf-cancel", () => {
   $("#new-form").hidden = true;
-  if (state.currentId) $("#view").hidden = false;
+  if (state.currentId) { $("#view").hidden = false; schedulePoll(); }
   else $("#empty").hidden = false;
 });
 bind("#nf-pick", pickNative);
@@ -1565,7 +1630,7 @@ bind("#pk-ok", () => {
   closePicker();
 });
 
-const installUiState = {};
+const installUiState = Object.create(null);
 
 /* 参与者里选中了未安装或可升级应用时，给出精确版本一键安装/升级 + 登录窗口 */
 function syncInstallHint() {
@@ -1573,7 +1638,7 @@ function syncInstallHint() {
   if (!host) return;
   const targets = [...new Set(state.participantKinds)].filter((k) => {
     const a = state.agentList.find((x) => x.kind === k);
-    return a && (a.installed === false || a.updateAvailable);
+    return a && (a.installed === false || a.updateAvailable || a.rollbackVersion);
   });
   if (targets.length === 0) { host.hidden = true; host.innerHTML = ""; return; }
   host.hidden = false;
@@ -1581,6 +1646,7 @@ function syncInstallHint() {
     .map((k) => {
       const a = state.agentList.find((x) => x.kind === k);
       const isUpgrade = !!(a.installed && a.updateAvailable);
+      if (a.installed && !isUpgrade) return esc(k) + " " + Workbench.rollbackButton(a);
       const targetVer = a.latestVersion ?? a.version;
       const st = installUiState[k] ?? {};
       const status = st.running
@@ -1600,9 +1666,9 @@ function syncInstallHint() {
         : esc(k) + " 未安装——";
       const installDesc =
         a.distKind === "binary" || !a.pkg
-          ? prefix + "将下载官方预编译程序 v" + esc(targetVer) + "（SHA256 校验）。"
+          ? prefix + "将下载官方预编译程序 v" + esc(targetVer) + "（仅在注册表提供摘要时校验 SHA256）。"
           : prefix + "将精确" + (isUpgrade ? "升级" : "安装") + " " + esc(a.pkg) + "@" + esc(targetVer) + "（需本机 Node.js/npm）。";
-      return '<div><span class="muted small">' + installDesc + status + '</span> <button type="button" class="ghost" data-install="' + esc(k) + '"' + (st.running ? " disabled" : "") + ">" + actionLabel + "</button>" + loginBtn + "</div>";
+      return '<div><span class="muted small">' + installDesc + status + '</span> <button type="button" class="ghost" data-install="' + esc(k) + '"' + (st.running ? " disabled" : "") + ">" + actionLabel + "</button>" + loginBtn + Workbench.rollbackButton(a) + "</div>";
     })
     .join("");
   for (const b of host.querySelectorAll("[data-install]")) {
@@ -1675,7 +1741,7 @@ function renderParticipantRows() {
               const missing = list.filter((a) => !a.installed);
               const opt = (a) => {
                 const verTag = a.installed && a.updateAvailable ? `（可升级 ${a.latestVersion}）` : "";
-                return `<option value="${esc(a.kind)}" ${a.kind === kind ? "selected" : ""}>${esc(a.label)}${esc(verTag)}${a.installed === false ? "（未安装）" : ""}</option>`;
+                return `<option value="${esc(a.kind)}" ${a.kind === kind ? "selected" : ""}>${esc(a.label)}${esc(verTag)}${a.verified === false ? " · 通用适配，未验证" : ""}${a.installed === false ? "（未安装）" : ""}</option>`;
               };
               return (
                 installed.map(opt).join("") +
@@ -1726,12 +1792,12 @@ function updateParticipantButtons() {
 }
 
 function resetParticipantKinds() {
-  const available = new Set(state.agentList.map((a) => a.kind));
+  const available = new Set(state.agentList.filter((a) => a.installed).map((a) => a.kind));
   const defaults = state.defaultPair.filter((k) => available.has(k));
   state.participantKinds =
     defaults.length > 0
       ? defaults.slice(0, 5)
-      : state.agentList.slice(0, 2).map((a) => a.kind);
+      : Array.from(available).slice(0, 2);
   state.participantRoles = state.participantKinds.map(() => "");
   state.newFormRunMode = null;
 }
@@ -1748,7 +1814,11 @@ function syncParticipantHints() {
 /* 目录序 = registry 原生数组序（不稳定）：已安装优先、同段按 kind 字母序。
  * 平铺下拉里未安装项沉底置灰；slice(0,2)/find 兜底也因此落到已装项而非未装项 */
 function sortAgents(list) {
-  return (Array.isArray(list) ? list : []).sort(
+  const catalog = Array.isArray(list) ? [...list] : [];
+  if (!catalog.some((a) => a.kind === "mock")) catalog.push({
+    kind: "mock", label: "Mock（模拟，不调用模型）", installed: true,
+  });
+  return catalog.sort(
     (a, b) => (b.installed ? 1 : 0) - (a.installed ? 1 : 0) || a.kind.localeCompare(b.kind),
   );
 }

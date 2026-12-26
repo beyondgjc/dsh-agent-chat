@@ -1,6 +1,6 @@
 {
   "name": "dsh-agent-chat",
-  "version": "0.2.27",
+  "version": "0.2.28",
   "description": "把 Super Agent 群聊（本机 workbench）接入 dsh：agent 工具 + 群聊板面侧栏",
   "type": "module",
   "main": "lib/index.js",
@@ -19,7 +19,7 @@
   "scripts": {
     "build": "tsdown && node scripts/build-engine.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node --test src/host/super-api.test.ts src/host/apply.test.ts src/host/route.test.ts src/host/engine.test.ts src/host/engine-download.test.ts",
+    "test": "node --test src/client/index.test.ts src/host/workbench.test.ts src/host/super-api.test.ts src/host/apply.test.ts src/host/route.test.ts src/host/engine.test.ts src/host/engine-download.test.ts",
     "deploy": "npm run typecheck && npm test && npm run build && node scripts/verify-deploy.mjs",
     "pack:artifact": "node scripts/pack-engine-artifact.mjs",
     "publish-engine": "node scripts/publish-engine.mjs",

@@ -4,13 +4,7 @@
 //      前导 ';' 抵消多插件 combo 拼接的 ASI 歧义。
 //   2) 宿主半侧（index → lib/index.js）：保持 ESM，由 DSH 的 Loader import，绝不能包 IIFE。
 //   @deepseek-ai/*、react 一律外部化（由 DSH 宿主/页面平台模块提供）。
-import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { readFileSync } from 'node:fs'
 import { defineConfig } from 'tsdown'
-
-const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)))
-export const pluginVersion = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8')).version
 
 const shared = {
   platform: 'node',
@@ -18,6 +12,12 @@ const shared = {
   dts: false,
   outDir: 'lib',
   clean: false,
+  // tsdown 0.12 会传入两个已被 rolldown 1.x 移除的顶层选项。只剔除空默认值。
+  inputOptions(options) {
+    for (const key of ['define', 'inject']) {
+      if (options[key] && !Object.keys(options[key]).length) delete options[key]
+    }
+  },
 }
 
 export default defineConfig([
@@ -34,6 +34,5 @@ export default defineConfig([
     ...shared,
     entry: { index: 'src/host/index.ts' },
     external: [/^@deepseek-ai\//, /^node:/],
-    define: { __PLUGIN_VERSION__: JSON.stringify(pluginVersion) },
   },
 ])

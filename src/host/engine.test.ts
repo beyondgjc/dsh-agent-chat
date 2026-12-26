@@ -8,13 +8,20 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { engineBundlePath, engineStatus, killEngine, spawnBundledEngine } from './engine.ts'
+import { engineBundlePath, engineStatus, killEngine, spawnBundledEngine, ensureEngine } from './engine.ts'
 
 describe('bundled engine（梯度 0 捆绑引擎）', () => {
-  test('spawn → portfile 握手 → API 200 → 回收', { timeout: 30_000 }, async () => {
+  test('dispose 在探测期间发生时不再启动子进程', async () => {
+    const lifetime = new AbortController()
+    const result = ensureEngine(async () => 'http://127.0.0.1:1', lifetime.signal)
+    lifetime.abort()
+    assert.equal((await result).spawned, false)
+  })
+
+  test('spawn → portfile 握手 → API 200 → 回收', { timeout: 30_000 }, async (t) => {
     const bundle = engineBundlePath()
     if (!bundle) {
-      console.warn('lib/engine.js 不存在（未跑 build-engine）——跳过')
+      t.skip('无私有引擎构建产物')
       return
     }
     const dataDir = mkdtempSync(join(tmpdir(), 'dsh-agent-chat-engine-'))

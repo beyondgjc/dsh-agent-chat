@@ -8,7 +8,7 @@
  * 本插件在 apply() 时把 SKILL.md 幂等同步到用户根 ~/.dsh/skills/agent-chat/：
  * 内容没变就不写；卸载插件不回收（skill 留着无害，避免误删用户目录里的东西）。
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -65,30 +65,30 @@ export interface SkillSyncResult {
   changed: boolean
 }
 
-/** 把 SKILL.md 幂等写到用户 skill 根；内容一致则跳过。homeDir 仅供测试注入。 */
+/** 同名文件可能是用户自己的。只创建，不替换，也不跟随技能目录链接。 */
 export function syncAgentChatSkill(homeDir: string = homedir()): SkillSyncResult {
   const dir = join(homeDir, '.dsh', 'skills', SKILL_DIRNAME)
   const file = join(dir, 'SKILL.md')
-  let existing: string | null = null
-  if (existsSync(file)) {
-    try {
-      existing = readFileSync(file, 'utf8')
-    } catch {
-      existing = null
-    }
-  }
-  if (existing === SKILL_MD) return { path: file, changed: false }
   mkdirSync(dir, { recursive: true })
-  writeFileSync(file, SKILL_MD, 'utf8')
+  if (!lstatSync(dir).isDirectory()) return { path: file, changed: false }
+  try {
+    writeFileSync(file, SKILL_MD, { encoding: 'utf8', flag: 'wx' })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return { path: file, changed: false }
+    throw error
+  }
   return { path: file, changed: true }
 }
 
-/** 工具面关闭时回收已同步的 skill 目录——stale 内容会把模型指向不存在的工具。尽力而为不抛错。 */
+/** 仅回收本版本生成且未被用户编辑过的文件。目录非空时保留。 */
 export function removeAgentChatSkill(homeDir: string = homedir()): boolean {
   const dir = join(homeDir, '.dsh', 'skills', SKILL_DIRNAME)
   try {
-    if (!existsSync(dir)) return false
-    rmSync(dir, { recursive: true, force: true })
+    const file = join(dir, 'SKILL.md')
+    if (!lstatSync(dir).isDirectory() || !lstatSync(file).isFile()) return false
+    if (readFileSync(file, 'utf8') !== SKILL_MD) return false
+    unlinkSync(file)
+    try { rmdirSync(dir) } catch { /* 用户附件等仍在 */ }
     return true
   } catch {
     return false

@@ -4,11 +4,24 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from './index.ts'
-import { syncAgentChatSkill } from './skill.ts'
+import { removeAgentChatSkill, syncAgentChatSkill } from './skill.ts'
+
+test('工具开关保留同名自定义技能和目录中的其他内容', () => {
+  const home = mkdtempSync(join(tmpdir(), 'skill-owner-'))
+  const file = syncAgentChatSkill(home).path
+  const note = join(file, '..', 'notes.md')
+  writeFileSync(note, 'notes')
+  assert.equal(removeAgentChatSkill(home), true)
+  assert.equal(readFileSync(note, 'utf8'), 'notes')
+  writeFileSync(file, 'edited')
+  assert.equal(syncAgentChatSkill(home).changed, false)
+  assert.equal(removeAgentChatSkill(home), false)
+  assert.equal(readFileSync(file, 'utf8'), 'edited')
+})
 
 function makeStubCtx(): { ctx: any; tools: any[]; routes: any[]; labels: string[] } {
   const tools: any[] = []

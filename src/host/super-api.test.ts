@@ -61,6 +61,23 @@ test('resolveUpstream：无 env 无 portfile → 配置兜底；再无 → 默�
   rmSync(dir, { recursive: true, force: true })
 })
 
+test('拒绝远程、凭据和无效上游，保留 IPv6 本机', async () => {
+  for (const value of ['https://example.com', 'http://user@localhost', 'http://127.0.0.1/api', 'file:///tmp']) {
+    await withEnv({ SUPER_WORKBENCH_UPSTREAM: value }, () => assert.rejects(resolveUpstream(), /回环/))
+  }
+  await withEnv({ SUPER_WORKBENCH_UPSTREAM: 'http://[::1]:8000' }, async () => {
+    assert.equal(await resolveUpstream(), 'http://[::1]:8000')
+  })
+})
+
+test('发送后连接中断不得跨实例重放', async (t) => {
+  const calls = t.mock.method(globalThis, 'fetch', async () => { throw new Error('connection reset') })
+  await withEnv({ SUPER_WORKBENCH_UPSTREAM: 'http://127.0.0.1:8081' }, async () => {
+    await assert.rejects(createSuperApi().postMessage('g', 'hello'), /核对记录/)
+    assert.equal(calls.mock.callCount(), 1)
+  })
+})
+
 test('listGroups / postMessage 走 mock upstream；错误透出 message', async () => {
   const seen: Array<{ method: string; path: string; body: unknown }> = []
   const srv: Server = createServer((req, res) => {

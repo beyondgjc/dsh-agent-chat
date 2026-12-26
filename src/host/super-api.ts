@@ -13,8 +13,14 @@ import { join } from 'node:path'
 
 const DEFAULT_UPSTREAM = 'http://127.0.0.1:7980'
 
-function trimBase(raw: string): string {
-  return raw.replace(/\/+$/, '')
+function localBase(raw: string): string {
+  const url = new URL(raw)
+  if (!['http:', 'https:'].includes(url.protocol) ||
+      !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ||
+      url.username || url.password || url.search || url.hash || url.pathname !== '/') {
+    throw new Error('工作台地址必须是本机回环 HTTP(S) 地址，不能包含凭据、路径或查询参数')
+  }
+  return url.origin
 }
 
 /** pid 存活探测（process.kill(pid,0) 即存在性检查；EPERM = 存在但无权限，也算活着） */
@@ -35,12 +41,12 @@ async function readPortfile(): Promise<string | null> {
   try {
     const raw = (await readFile(join(dir, 'workbench.port'), 'utf8')).trim()
     // 旧格式：纯端口（桌面版 0.3.x 写入）——直接信任
-    if (/^\d{2,5}$/.test(raw)) return raw
+    if (/^\d{2,5}$/.test(raw) && Number(raw) > 0 && Number(raw) <= 65535) return raw
     // 新格式：JSON {port, pid, startedAt}——pid 已死视为残留 portfile，
     // 不再回退读取（否则端口被系统复用时可能连到陌生服务）
     try {
       const j = JSON.parse(raw) as { port?: number; pid?: number }
-      if (typeof j.port === 'number' && typeof j.pid === 'number') {
+      if (typeof j.port === 'number' && Number.isInteger(j.port) && j.port > 0 && j.port <= 65535 && typeof j.pid === 'number' && Number.isSafeInteger(j.pid) && j.pid > 0) {
         return pidAlive(j.pid) ? String(j.port) : null
       }
     } catch {
@@ -54,49 +60,37 @@ async function readPortfile(): Promise<string | null> {
 
 export async function resolveUpstream(configured?: string): Promise<string> {
   const env = process.env.SUPER_WORKBENCH_UPSTREAM?.trim()
-  if (env) return trimBase(env)
+  if (env) return localBase(env)
   const port = await readPortfile()
   if (port) return `http://127.0.0.1:${port}`
-  if (configured?.trim()) return trimBase(configured)
+  if (configured?.trim()) return localBase(configured)
   return DEFAULT_UPSTREAM
 }
 
 /** workbench 的 JSON 错误体形如 {"error": "..."}——透出 message，不吞成 "500" */
 async function requestJson(base: string, path: string, init?: RequestInit): Promise<unknown> {
+  if (!path.startsWith('/api/') || !new URL(base + path).pathname.startsWith('/api/')) {
+    throw new Error('工作台请求必须位于 /api/ 下')
+  }
+  // 连接断开时提交可能已落盘。不能猜测默认端口，更不能重放写入。
   let resp: Response
+  let body: unknown
   try {
-    resp = await fetch(`${base}${path}`, {
+    resp = await fetch(base + path, {
       ...init,
+      redirect: 'error',
+      signal: init?.signal ?? AbortSignal.timeout(120_000),
       headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
     })
-  } catch (err) {
-    // portfile 可能指向已退出的实例：回退默认端口再试一次（CLI 固定 7980 的场景）
-    const fallback = DEFAULT_UPSTREAM
-    if (trimBase(base) !== fallback) {
-      try {
-        resp = await fetch(`${fallback}${path}`, {
-          ...init,
-          headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
-        })
-        base = fallback
-      } catch {
-        throw new Error(
-          `Super Agent workbench（${base} 与 ${fallback}）均不可达：${String((err as Error)?.message ?? err)}。`
-            + '请确认 Super Agent 桌面版正在运行，或 `npm run workbench` 已启动。',
-        )
-      }
-    } else {
-      throw new Error(
-        `Super Agent workbench（${base}）不可达：${String((err as Error)?.message ?? err)}。`
-          + '请确认 Super Agent 桌面版正在运行，或 `npm run workbench` 已启动。',
-      )
-    }
+    body = await resp.json()
+  } catch (error) {
+    if (init?.signal?.aborted) throw error
+    throw Object.assign(new Error('工作台连接或响应异常，请核对记录后再重试。'), { cause: error })
   }
-  const body: unknown = await resp.json().catch(() => ({}))
   if (!resp.ok) {
     const msg =
       (body as { error?: string })?.error ?? `HTTP ${resp.status}`
-    const e: any = new Error(`Super Agent API ${path} 失败：${msg}`)
+    const e: Error & { body?: object } = new Error(`Super Agent API ${path} 失败：${msg}`)
     // 保留完整错误体（恢复门 payload / sensitiveHits 等结构化信息）
     if (body && typeof body === 'object') e.body = body
     throw e
@@ -291,9 +285,9 @@ export function createSuperApi(configuredUpstream?: string): SuperApi {
     },
     async discussionExport(id: string): Promise<string> {
       const b = await base()
-      const resp = await fetch(`${b}/api/discussions/${encodeURIComponent(id)}/export`)
+      const resp = await fetch(`${b}/api/discussions/${encodeURIComponent(id)}/export`, { redirect: 'error', signal: AbortSignal.timeout(30_000) })
       if (!resp.ok) {
-        const j: any = await resp.json().catch(() => ({}))
+        const j = await resp.json().catch(() => ({})) as { error?: string }
         throw new Error(j?.error ?? `HTTP ${resp.status}`)
       }
       return await resp.text()

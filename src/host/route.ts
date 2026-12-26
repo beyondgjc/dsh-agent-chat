@@ -56,34 +56,6 @@ export const SHELL_HTML = `<!doctype html>
   html[data-theme="signal"] body { background: var(--bg); color: var(--text); }
   .frames { flex: 1; display: flex; min-height: 0; }
   .frames iframe { flex: 1; width: 100%; border: none; display: none; background: #10151b; }
-  /* 引擎初始化引导层：自成一体深色（不依赖 workbench 令牌），覆盖全页 */
-  #setup {
-    position: absolute; inset: 0; z-index: 9;
-    display: flex; align-items: center; justify-content: center;
-    background: #10151b;
-  }
-  #setup[hidden] { display: none; }
-  .setup-card { width: min(420px, 84%); text-align: center; }
-  .setup-title { font-size: 15px; font-weight: 700; margin-bottom: 14px; color: #e8ebee; }
-  .bar {
-    height: 8px; border-radius: 999px; background: rgba(255, 255, 255, 0.14);
-    overflow: hidden; margin: 0 6px;
-  }
-  .bar-fill {
-    height: 100%; width: 0%; border-radius: 999px;
-    background: #4d8fd6; transition: width .35s ease;
-  }
-  .bar-fill.indet { width: 38%; animation: setup-slide 1.1s ease-in-out infinite alternate; }
-  @keyframes setup-slide { from { margin-left: 0; } to { margin-left: 62%; } }
-  @media (prefers-reduced-motion: reduce) {
-    .bar-fill.indet { animation: none; width: 100%; opacity: .5; }
-  }
-  .setup-status { margin-top: 12px; font-size: 12.5px; color: #9aa5af; }
-  .setup-err {
-    margin-top: 12px; padding: 8px 12px; border-radius: 8px; text-align: left;
-    font-size: 12.5px; color: #ff8a7a; background: rgba(255, 90, 70, 0.12);
-    word-break: break-all;
-  }
   /* 版本徽标：仅在不健康（引擎版本不匹配/引擎未运行）时出现，右下角不扰民 */
   .ver-badge {
     position: absolute; right: 10px; bottom: 8px; z-index: 5;
@@ -150,16 +122,21 @@ export const SHELL_HTML = `<!doctype html>
     tab = t;
     frames[0].style.display = t === 'groups' ? 'flex' : 'none';
     frames[1].style.display = t === 'disc' ? 'flex' : 'none';
+    frames.forEach(function (f) {
+      f.contentWindow.postMessage({type:'agent-chat-visible', visible:f.dataset.page===t}, location.origin);
+    });
     try { sessionStorage.setItem(KEY, t); localStorage.setItem(KEY, t); } catch (e) {}
   }
   window.addEventListener('message', function (ev) {
-    if (ev.origin !== location.origin) return;
+    if (ev.origin !== location.origin ||
+        (ev.source !== window.parent && ev.source !== frames[0].contentWindow && ev.source !== frames[1].contentWindow)) return;
     var d = ev.data || {};
     if (d.type === 'agent-chat-tab' && (d.tab === 'groups' || d.tab === 'disc')) apply(d.tab);
     if (d.type === 'agent-chat-theme' && (d.theme === 'paper' || d.theme === 'signal')) {
       document.documentElement.dataset.theme = d.theme;
     }
   });
+  frames.forEach(function (f) { f.addEventListener('load', function () { apply(tab); }); });
   apply(tab === 'disc' ? 'disc' : 'groups');
   /* 主题跟随：同源直读「当前可见」内层 iframe 的 data-theme（500ms）。
      只读可见页——DSH 里两个内页存储分区各自为政（主题可能不同步），
@@ -196,8 +173,9 @@ export const SHELL_HTML = `<!doctype html>
       if (shellSawDown) {
         overlay.hidden = true;
         // 引擎是后起来的：内层页打开时 /wb 还不通，重载拿到真界面
-        frames[0].src = frames[0].src;
-        frames[1].src = frames[1].src;
+        frames.forEach(function (f) {
+          if (!f.contentDocument?.getElementById('main')) f.src = f.src;
+        });
         shellSawDown = false;
       }
       return;
@@ -268,23 +246,48 @@ export const SHELL_HTML = `<!doctype html>
  * 但本代理转发用服务端 fetch——不带 Origin，等于替跨源请求洗白（drive-by POST 可弹
  * 原生对话框/发消息/建群）。证据式判定：带 Origin 必须与 Host 同源；无 Origin 但
  * Sec-Fetch-Site 标记跨站（cross-site/same-site）也拒；两者皆无（服务端内部调用、
- * curl 等非浏览器客户端）放行。仅 /api 有状态变更；/wb、/setup 只读，不设卡。
+ * curl 等非浏览器客户端）放行。所有入口都受宿主授权检查保护。
  */
 function isSameOrigin(req: IncomingMessage): boolean {
   const headers = req.headers ?? {}
   const origin = headers.origin
+  if (headers['sec-fetch-site'] === 'cross-site' || headers['sec-fetch-site'] === 'same-site') return false
   if (typeof origin === 'string' && origin !== '') {
     try {
-      return new URL(origin).host === headers.host
+      const scheme = (req.socket as { encrypted?: boolean })?.encrypted ? 'https:' : 'http:'
+      return new URL(origin).origin === new URL(scheme + '//' + headers.host).origin
     } catch {
       return false // Origin 不可解析（含 sandbox 的 "null"）→ 一律视为跨源
     }
   }
-  const site = headers['sec-fetch-site']
-  return site !== 'cross-site' && site !== 'same-site'
+  return true
 }
 
-export function createSuperRouteHandler(api: SuperApi) {
+interface Connection {
+  requestRejection(req: IncomingMessage): number | undefined
+}
+
+/** Web 宿主的前端登录保护不自动覆盖插件自有前缀。旧宿主只允许回环。 */
+function authorize(req: IncomingMessage, connection?: Connection): number | undefined {
+  if (!isSameOrigin(req)) return 403
+  if (connection?.requestRejection) return connection.requestRejection(req)
+  const address = req.socket?.remoteAddress
+  if (address && !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(address)) return 403
+  if (req.headers?.host && !/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(req.headers.host)) return 403
+}
+
+async function requestBody(req: IncomingMessage): Promise<Buffer | null> {
+  const chunks: Buffer[] = []
+  let length = 0
+  for await (const chunk of req) {
+    length += chunk.length
+    if (length > 1_000_000) return null
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks)
+}
+
+export function createSuperRouteHandler(api: SuperApi, connection?: () => Connection | undefined) {
   return async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const rawUrl = req.url ?? '/'
     const qIdx = rawUrl.indexOf('?')
@@ -299,6 +302,11 @@ export function createSuperRouteHandler(api: SuperApi) {
       res.end(JSON.stringify(body))
     }
     try {
+      const rejection = authorize(req, connection?.())
+      if (rejection) {
+        send(rejection, { error: rejection === 401 ? '需要从 DSH 重新打开工作台' : '请求来源未获授权' })
+        return
+      }
       if (url === `${ROUTE_PREFIX}/health`) {
         send(200, { ok: true, upstream: await api.resolveBase() })
         return
@@ -328,7 +336,11 @@ export function createSuperRouteHandler(api: SuperApi) {
       if (url === WB_PREFIX || url === `${WB_PREFIX}/` || url.startsWith(`${WB_PREFIX}/`)) {
         const upstreamPath = (url.slice(WB_PREFIX.length) || '/') + query
         const base = await api.resolveBase()
-        const upstream = await fetch(`${base}${upstreamPath}`)
+        if (!/^\/(?:groups|group\.html|index\.html|(?:workbench|app|group)\.js|style\.css)?$/.test(url.slice(WB_PREFIX.length) || '/')) {
+          send(404, { error: 'unknown workbench asset' })
+          return
+        }
+        const upstream = await fetch(base + upstreamPath, { redirect: 'error', signal: AbortSignal.timeout(15_000) })
         const ctype = upstream.headers.get('content-type') ?? 'text/html; charset=utf-8'
         if (ctype.includes('text/html')) {
           let html = await upstream.text()
@@ -374,18 +386,14 @@ export function createSuperRouteHandler(api: SuperApi) {
         return
       }
       if (url === API_PREFIX || url.startsWith(`${API_PREFIX}/`)) {
-        if (!isSameOrigin(req)) {
-          send(403, { error: 'cross-origin request rejected' })
-          return
-        }
+        const data = await requestBody(req)
+        if (!data) { send(413, { error: '请求超过 1 MB' }); return }
         // 原生目录选择：捆绑引擎（无 GUI）弹不了系统对话框 → 由插件宿主代弹
         // （DSH Electron 主进程的 dialog）。非 DSH 形态返回 path:null，页面回退网页选择器。
         if (req.method === 'POST' && url === `${API_PREFIX}/fs/native-pick`) {
-          const chunks: Buffer[] = []
-          for await (const chunk of req) chunks.push(chunk as Buffer)
           let startDir: string | undefined
           try {
-            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as { cwd?: string }
+            const body = JSON.parse(data.toString('utf8') || '{}') as { cwd?: string }
             if (typeof body.cwd === 'string' && body.cwd.trim()) startDir = body.cwd
           } catch {
             /* 无 body */
@@ -396,17 +404,20 @@ export function createSuperRouteHandler(api: SuperApi) {
         }
         const upstreamPath = `/api${url.slice(API_PREFIX.length)}${query}`
         const base = await api.resolveBase()
-        const chunks: Buffer[] = []
-        for await (const chunk of req) chunks.push(chunk as Buffer)
-        const body = chunks.length > 0 ? Buffer.concat(chunks) : undefined
-        const upstream = await fetch(`${base}${upstreamPath}`, {
+        const body = data.length ? new Uint8Array(data) : undefined
+        const disconnected = new AbortController()
+        res.once?.('close', () => disconnected.abort())
+        const upstream = await fetch(base + upstreamPath, {
+          redirect: 'error',
+          signal: AbortSignal.any([disconnected.signal, AbortSignal.timeout(630_000)]),
           method: req.method ?? 'GET',
           headers: { 'content-type': 'application/json' },
           ...(body ? { body } : {}),
         })
         const text = await upstream.text()
         res.writeHead(upstream.status, {
-          'content-type': 'application/json; charset=utf-8',
+          'content-type': url.endsWith('/export') && upstream.ok ? 'text/markdown; charset=utf-8' : 'application/json; charset=utf-8',
+          'x-content-type-options': 'nosniff',
           'cache-control': 'no-store',
         })
         res.end(text)
@@ -425,7 +436,7 @@ export function registerSuperRoute(ctx: any, api: SuperApi): void {
       ctx.webServer.register({
         kind: 'prefix',
         path: ROUTE_PREFIX,
-        handler: createSuperRouteHandler(api),
+        handler: createSuperRouteHandler(api, () => ctx.get?.('connection')),
       }),
     'dsh-agent-chat: /dsh-agent-chat-598 route',
   )

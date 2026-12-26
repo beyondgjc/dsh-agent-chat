@@ -94,7 +94,10 @@ npm run deploy   # typecheck + test + build（tsdown + esbuild 引擎 bundle）+
   生效），并清理旧构建残留的孤儿文件。**重启 DSH 生效**；仅改 `public/`（引擎 UI）时 F5 面板即可
 - `npm run deploy -- --no-engine`（或 `DSH_DEPLOY_NO_ENGINE=1`）：不同步捆绑引擎副本——
   验证"首启下载为主路径"的发布形态，否则捆绑副本永远遮蔽下载路径且版本徽标显示 vdev
-- 单测：`npm test`（上游发现 / apply 冒烟 / 路由 10 用例 / 引擎 / 下载校验五组，node --test）
+- `npm test` 使用 Node 内建测试，覆盖客户端挂载、展示逻辑、宿主代理、引擎进程与下载。请先构建再测试进程握手。缺少私有引擎时该项会明确跳过。
+- 隔离联调请使用临时 DSH 档案，单独设置 `SUPER_AGENT_DATA_DIR` 与 `DSH_AGENT_CHAT_CACHE`，仅选 Mock。先确认工作目录和安装目录无硬链接共享，再运行构建。`npm run deploy` 会直接影响安装档案。
+- 前端源文件由相邻引擎的 `packages/workbench/public` 复制至此仓库。维护两处同版本副本，包含两页共用的 `workbench.js`。
+- 路由优先使用 DSH 连接服务的请求校验，旧宿主限回环。上游仅支持本机 HTTP(S) 根地址。连接失败时核对记录再重试，尤其是发消息和安装。
 - CI（`.github/workflows/ci.yml`）：ubuntu + Node 24，typecheck + test + build，无私有仓库时引擎部分自动跳过
 
 ### 3.3 运行形态与联调
@@ -103,9 +106,9 @@ npm run deploy   # typecheck + test + build（tsdown + esbuild 引擎 bundle）+
 
 | 顺序 | 条件 | 动作 |
 |---|---|---|
-| 1 | 探测到存活实例（portfile + pid 存活校验） | 直接复用 |
+| 1 | 探测到存活实例（portfile + pid 存活校验） | 复用，版本不符时保留旧进程，等它退出后再切换 |
 | 2 | 无存活实例 | 拉起捆绑引擎（lib/engine.js，DSH runtimes node，动态端口） |
-| 3 | 无捆绑副本 | 首启下载：GitHub Releases artifact → SHA256 校验 → `~/.dsh/cache/dsh-agent-chat/<version>/` |
+| 3 | 无捆绑副本 | 优先复用版本缓存。首启下载 GitHub Releases artifact，校验版本、大小和 SHA256 后暂存、检查再切换至 `~/.dsh/cache/dsh-agent-chat/<version>/` |
 | 4 | 下载失败 | 面板引导横幅（原因 + 桌面版安装建议） |
 
 **上游发现四层**：env `SUPER_WORKBENCH_UPSTREAM` → portfile → 插件配置 `upstream` → 默认 `http://127.0.0.1:7980`。
@@ -136,8 +139,7 @@ npm run deploy   # typecheck + test + build（tsdown + esbuild 引擎 bundle）+
 
 ### 4.1 版本号
 
-唯一真源是插件仓 `package.json` 的 `version`（当前 0.2.26，npm 包同名同步）：tsdown 以
-`__PLUGIN_VERSION__` 注入 host，运行时决定缓存子目录（`~/.dsh/cache/dsh-agent-chat/<version>/`）、
+版本号从插件仓 `package.json` 的 `version` 运行时读取，用于缓存子目录（`~/.dsh/cache/dsh-agent-chat/<version>/`）、
 Release tag（`v<version>`）与 npm 引擎下载 URL（Releases/download/v<version>/）。
 **引擎/编排有实质变更才 bump**；纯插件壳小改不必 bump（捆绑副本随 lib 走）。
 
@@ -210,7 +212,7 @@ npm run desktop:dist     # electron-builder --win → apps/desktop/release/
 | 「启动时没能加载」/插件半死 | profile 缺 chunk 或硬链接断裂 → `npm run deploy`（自动重链接 + 清孤儿） |
 | 版本徽标显示 vdev | `package.json` 没同步进 profile（deploy 会补）；或在验证发布形态时忘了 `--no-engine` |
 | 面板白屏/连接失败 | 看 `/setup/status`；校验 portfile（JSON，pid 存活才采信）；引擎死亡时面板自动退避重连 1s→15s |
-| 升级后仍是旧行为 | 旧引擎实例存活钉死 → portfile 带版本，版本守卫应自动换新；仍钉死则手动结束旧引擎进程再重启 DSH |
+| 升级后仍是旧行为 | 检查 /setup/status 的 pluginVersion 和 engineVersion。为避免打断任务，插件会复用存活的旧引擎。等待任务结束，正常退出旧实例后重启 DSH |
 | 拉人报"适配器未安装" | `npm run agents:install`（产品仓），或确认 `%LOCALAPPDATA%\SuperAgent\apps` 下有对应 kind |
 | 首启下载 404 | 刚发布的传播延迟（等几分钟）；或 npm 版本与 Release tag 不齐（npm 版本与 artifact 必须成对发布） |
 | npm publish 假成功（unpkg 404） | 本机透明代理吞 finalize——发布一律走 CI（§4.3）；本机 GET 验证不可信 |
